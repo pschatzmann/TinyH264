@@ -229,10 +229,8 @@ class SoftwareEncoder {
    * the exact step sizes. Must be called at least once before ever
    * leaving `qp` at -1; can be called again later to retarget mid-
    * sequence (e.g. a bandwidth change) - takes effect starting with the
-   * next rate-controlled call. Virtual and bool-returning so a subclass
-   * that doesn't support rate control (see encoder/h264_hw_encoder_p4.h::
-   * HwEncoderP4) can report that back to the caller instead of silently
-   * ignoring the call - always true here.
+   * next rate-controlled call. Always
+   * returns true; the hardware encoder (HwEncoderP4) ignores it.
    */
   virtual bool setTargetBitrate(int bitsPerSecond, double fps) {
     int bytes = (int)(bitsPerSecond / fps / 8.0);
@@ -333,10 +331,8 @@ class SoftwareEncoder {
    * correctness issue). Clamped to >= 1; values are otherwise
    * unconstrained (a larger-than-8 range is legal too, just slower and
    * rarely useful since real content-to-content motion beyond 8 pixels/
-   * frame at typical frame rates is uncommon). Virtual and bool-returning
-   * so a subclass that doesn't support motion search at all (see
-   * encoder/h264_hw_encoder_p4.h::HwEncoderP4) can report that back to
-   * the caller instead of silently ignoring the call - always true here.
+   * frame at typical frame rates is uncommon). Always
+   * returns true; the hardware encoder (HwEncoderP4) ignores it.
    */
   virtual bool setMotionSearchRange(int range) {
     if (range < 1) range = 1;
@@ -359,11 +355,8 @@ class SoftwareEncoder {
    * SAD (a real, data-dependent quality/compression tradeoff, not just a
    * speed dial - see the Optimizations wiki page's "Encoding" chapter,
    * "Fast search algorithm"). Defaults to Exhaustive so existing
-   * behavior/bit-exactness is unchanged unless a caller opts in. Virtual
-   * and bool-returning so a subclass that doesn't support motion search
-   * at all (see encoder/h264_hw_encoder_p4.h::HwEncoderP4) can report
-   * that back to the caller instead of silently ignoring the call -
-   * always true here.
+   * behavior/bit-exactness is unchanged unless a caller opts in. Always
+   * returns true; the hardware encoder (HwEncoderP4) ignores it.
    */
   virtual bool setMotionSearchAlgorithm(MotionSearchAlgorithm algorithm) {
     motionSearchAlgorithm_ = algorithm;
@@ -394,9 +387,8 @@ class SoftwareEncoder {
    * but insulates a caller from needing to know that's currently the only
    * one. See the Encoding wiki page and the Optimizations wiki page for the
    * real compression/quality tradeoff `Fast` carries - this is not a free
-   * win, so it stays opt-in either way it's reached. Virtual and
-   * bool-returning for the same reason as setMotionSearchAlgorithm()
-   * (which this forwards to) - always true here.
+   * win, so it stays opt-in either way it's reached. Always
+   * returns true; the hardware encoder (HwEncoderP4) ignores it.
    */
   virtual bool setAllOptimizationsActive(bool active) {
     return setMotionSearchAlgorithm(active ? MotionSearchAlgorithm::Fast

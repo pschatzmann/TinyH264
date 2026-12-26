@@ -78,8 +78,9 @@
 //   TinyH264Encoder<StdAllocator<uint8_t>, MotionCompensationCpp> encoder;
 //
 // The MotionEstimation template parameter does the same for the motion search
-// (encoder/h264_motion_estimation.h): MotionEstimationS3 (SIMD) on an ESP32-S3,
-// MotionEstimationWord on the others. To use the portable one:
+// (encoder/h264_motion_estimation.h): MotionEstimationS3/-P4 (SIMD) on an
+// ESP32-S3/-P4, MotionEstimationCpp on an ESP32 and RP2040, MotionEstimationWord
+// on the others. To use the portable one everywhere:
 //   TinyH264Encoder<StdAllocator<uint8_t>, DefaultMotionCompensation,
 //                   MotionEstimationCpp> encoder;
 //
@@ -145,9 +146,10 @@ class TinyH264Encoder {
 
   /**
    * Switches `encodeFrame()` (and its color-format overloads) between
-   * this library's own software Baseline/CAVLC pipeline (the default)
-   * and ESP32-P4's dedicated hardware H.264 encoder
-   * (`encoder/h264_hw_encoder_p4.h::HwEncoderP4`). Returns false and
+   * this library's own software Baseline/CAVLC pipeline and ESP32-P4's
+   * dedicated hardware H.264 encoder
+   * (`encoder/h264_hw_encoder_p4.h::HwEncoderP4`), which is the default
+   * where it is available. Returns false and
    * leaves the previous mode in effect if `enable` is true but
    * `hardwareAvailable()` is false.
    *
@@ -164,9 +166,9 @@ class TinyH264Encoder {
    * - `setKeyframeInterval()` becomes the hardware's own GOP size.
    * - `setMotionSearchRange()`/`setMotionSearchAlgorithm()`/
    *   `setAllOptimizationsActive()`/`setTargetBitrate()` are software-
-   *   encoder-specific - each now returns `false` while hardware mode
-   *   is active (still applied to the inherited software fallback, just
-   *   not to hardware itself - see each one's own comment).
+   *   encoder-specific: the hardware ignores them. They still return
+   *   `true`, because they apply whenever the software encoder is used
+   *   instead (see above, or if the hardware fails).
    * - Unlike the software path, there's no per-call I/P decision to
    *   reason about - the hardware decides GOP placement entirely on its
    *   own once opened.
@@ -278,10 +280,9 @@ class TinyH264Encoder {
    * two-pass/lookahead one - see SoftwareEncoder::setTargetBitrate()'s
    * own comment (encoder/h264_encoder.h) for exactly how it adapts. Must
    * be called at least once before ever encoding with `qp == -1`; safe
-   * to call again later to retarget mid-sequence. Returns `false` while
-   * hardware mode is active (see setUseHardware()) - the call still
-   * takes effect for the inherited software fallback, but hardware
-   * itself has no rate-control mode to apply it to.
+   * to call again later to retarget mid-sequence. Always
+   * returns `true`. The hardware encoder has no rate control and ignores
+   * it (see setUseHardware()).
    */
   bool setTargetBitrate(int bitsPerSecond, double fps) {
     return concreteEncoder_.setTargetBitrate(bitsPerSecond, fps);
@@ -350,11 +351,11 @@ class TinyH264Encoder {
   /**
    * Overrides the +/-pixel window the motion search checks per
    * P-macroblock - see SoftwareEncoder::setMotionSearchRange()'s own
-   * comment (default 8) for the speed/compression tradeoff. Search cost
-   * is O(range^2); a smaller range encodes faster but can't represent
+   * comment (default 8) for the speed/compression tradeoff. A
+   * smaller range encodes faster with `Exhaustive`, but can't represent
    * motion larger than `range` pixels/frame (encoded via a bigger
-   * residual instead, not a correctness issue). Returns `false` while
-   * hardware mode is active - motion search is software-only.
+   * residual instead, not a correctness issue). Always returns
+   * `true`; the hardware encoder ignores it.
    */
   bool setMotionSearchRange(int range) {
     return concreteEncoder_.setMotionSearchRange(range);
@@ -377,8 +378,7 @@ class TinyH264Encoder {
    *
    *   encoder.setMotionSearchAlgorithm(MotionSearchAlgorithm::Fast);
    *
-   * Returns `false` while hardware mode is active - motion search is
-   * software-only.
+   * Always returns `true`; the hardware encoder ignores it.
    */
   bool setMotionSearchAlgorithm(MotionSearchAlgorithm algorithm) {
     return concreteEncoder_.setMotionSearchAlgorithm(algorithm);
@@ -399,8 +399,7 @@ class TinyH264Encoder {
    *   encoder.setAllOptimizationsActive(true);  // faster, real compression
    *                                              // tradeoff on some content
    *
-   * Returns `false` while hardware mode is active - see
-   * setMotionSearchAlgorithm().
+   * Always returns `true`; the hardware encoder ignores it.
    */
   bool setAllOptimizationsActive(bool active) {
     return concreteEncoder_.setAllOptimizationsActive(active);
