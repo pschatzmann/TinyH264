@@ -321,7 +321,7 @@ class SoftwareEncoder {
    * motion vector - defaults to 8 (this project's original, still-
    * default search window). Search cost is O(range^2)
    * ((2*range+1)^2 candidate positions, each a 256-pixel SAD - see
-   * docs/optimizations.md's "Encoding" chapter for measured
+   * the Optimizations wiki page's "Encoding" chapter for measured
    * numbers, e.g. ~730ms/P-frame at the default range=8 on real ESP32/
    * RP2040 hardware at QCIF): a smaller range trades this away
    * proportionally faster, at the cost of not finding motion vectors
@@ -355,7 +355,7 @@ class SoftwareEncoder {
    * content vs. 289 at the default range=8) but is a *local* search - it
    * can settle on a locally-good match that isn't the true global-best
    * SAD (a real, data-dependent quality/compression tradeoff, not just a
-   * speed dial - see docs/optimizations.md's "Encoding" chapter,
+   * speed dial - see the Optimizations wiki page's "Encoding" chapter,
    * "Fast search algorithm"). Defaults to Exhaustive so existing
    * behavior/bit-exactness is unchanged unless a caller opts in. Virtual
    * and bool-returning so a subclass that doesn't support motion search
@@ -380,7 +380,7 @@ class SoftwareEncoder {
    * setMotionSearchRange(): that's a continuous speed/compression dial,
    * not an on/off optimization, and combining it with `Fast` measured
    * almost no additional benefit over `Fast` alone anyway (see
-   * docs/optimizations.md's "Encoding" chapter) - so this
+   * the Optimizations wiki page's "Encoding" chapter) - so this
    * intentionally leaves it at whatever the caller already configured.
    * Also does not touch anything permanently applied with no tradeoff
    * (the SAD branch-elimination fix, the duplicate motion-compensation/
@@ -390,7 +390,7 @@ class SoftwareEncoder {
    * as more are added over time - equivalent to calling
    * setMotionSearchAlgorithm(MotionSearchAlgorithm::Fast) directly today,
    * but insulates a caller from needing to know that's currently the only
-   * one. See docs/encoding.md and docs/optimizations.md for the
+   * one. See the Encoding wiki page and the Optimizations wiki page for the
    * real compression/quality tradeoff `Fast` carries - this is not a free
    * win, so it stays opt-in either way it's reached. Virtual and
    * bool-returning for the same reason as setMotionSearchAlgorithm()
@@ -497,7 +497,7 @@ class SoftwareEncoder {
    * established width/height, frame_num) back to how a freshly
    * constructed Encoder starts - the counterpart to begin(), for callers
    * that want to reclaim this encoder's resident memory (~76KB+ for
-   * frame_+refFrame_ alone at QCIF - see docs/memory-budget.md) before
+   * frame_+refFrame_ alone at QCIF - see the Memory Budget wiki page) before
    * starting an unrelated sequence, or before
    * doing something else memory-hungry, rather than keeping it allocated
    * for the rest of the program's lifetime. Deliberately leaves

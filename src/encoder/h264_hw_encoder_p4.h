@@ -429,7 +429,7 @@ inline void h264SetRoiFixedQpPassthroughCtrl1() {
 /// Ported from `h264_ll_set_decimate_score()`. A REAL, previously-missing
 /// piece of `HwEncoderP4::open()`'s setup, found via
 /// `encodeDiagnostic()`'s FSM trace (see
-/// docs/esp32-p4-hardware-encoder-investigation.md): Espressif's own driver always
+/// the ESP32-P4 Hardware Encoder Investigation wiki page): Espressif's own driver always
 /// explicitly writes this before ever starting an encode (defaults
 /// `H264_SCORE_LUMA=6`/`H264_SCORE_CHROMA=7` - not 0), but this port
 /// never had until now, leaving it at the hardware's own power-on-reset
@@ -1112,7 +1112,7 @@ class HwEncoderP4 : public SoftwareEncoder {
    * API, only for narrowing down exactly where the hardware pipeline
    * stalls (kept for future debugging - the specific "encode() always
    * times out waiting for FRAME_DONE" issue this was built to diagnose
-   * is resolved, see docs/esp32-p4-hardware-encoder-investigation.md).
+   * is resolved, see the ESP32-P4 Hardware Encoder Investigation wiki page).
    * Identical to encode() up through starting the frame, but instead of
    * blocking on the interrupt-driven
    * semaphore with one 1-second timeout, polls the raw interrupt status
@@ -1399,7 +1399,7 @@ class HwEncoderP4 : public SoftwareEncoder {
       // esp_h264_enc_hw_set_slice()'s hardcoded db_ena=true) - being
       // tested here as a hypothesis for the slice-header-bit-length
       // mismatch fed into the 8-byte-alignment register split, see
-      // docs/esp32-p4-hardware-encoder-investigation.md.
+      // the ESP32-P4 Hardware Encoder Investigation wiki page.
       writePpsRbsp(ppsBw, hwQp_, /*dbEna=*/true);
       n = writeNalUnit(dst + o, dstCapacity - o, /*nalRefIdc=*/3,
                         /*nalType=*/8, rbsp, ppsBw.bytesWritten());

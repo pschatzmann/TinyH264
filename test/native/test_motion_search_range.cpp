@@ -4,7 +4,7 @@
  * h264_macroblock_encode_inter.h's motionSearch16x16() for the
  * mechanism) - the runtime-configurable +/-pixel motion search window,
  * added per user request as the "shrink the search range" option
- * documented in docs/optimizations.md's "Encoding" chapter.
+ * documented in the Optimizations wiki page's "Encoding" chapter.
  *
  * Checks:
  * 1. Default is 8 (this project's original, unconfigurable-until-now

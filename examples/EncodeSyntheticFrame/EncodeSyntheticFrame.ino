@@ -8,7 +8,7 @@
  * (fixed via setQp(), or rate control via setTargetBitrate()) once, then
  * just encoder.encodeFrame(srcY, srcU, srcV, dst, dstCapacity) per
  * picture - I-frame/P-frame dispatch and periodic keyframes happen
- * automatically. See docs/encoding.md for the full API and encoder
+ * automatically. See the Encoding wiki page for the full API and encoder
  * scope. Validated via arduino-cli against esp32:esp32:esp32 and
  * rp2040:rp2040:rpipico.
  *
@@ -38,15 +38,15 @@ static const double kFps = 25.0;
 // +/-pixel motion search window (default 8, same as never calling
 // setMotionSearchRange() at all) - lower this to trade encode speed for
 // worse compression on fast motion (search cost is roughly O(range^2) -
-// see docs/optimizations.md's "Encoding" chapter for measured
+// see the Optimizations wiki page's "Encoding" chapter for measured
 // numbers at the default).
 static const int kMotionSearchRange = 8;
 
 // Exhaustive (default) checks every candidate in the +/-kMotionSearchRange
 // window and always finds the true best-SAD match; Fast (Diamond Search)
 // checks far fewer candidates and is faster, but can settle for a locally-
-// rather than globally-best match on some content (see docs/encoding.md's
-// "Motion search algorithm" section and docs/optimizations.md's
+// rather than globally-best match on some content (see the Encoding wiki page's
+// "Motion search algorithm" section and the Optimizations wiki page's
 // "Encoding" chapter for the measured tradeoff) - flip this to
 // MotionSearchAlgorithm::Fast to try it.
 static const MotionSearchAlgorithm kMotionSearchAlgorithm =
@@ -121,7 +121,7 @@ static void makeTestPattern(int shiftX) {
  * since rate control's adaptive QP lives inside the software Encoder,
  * not synced back up to TinyH264Encoder's own qp_) - so rate control
  * mode never attempts hardware at all, cheaply, every call. Fixed QP
- * mode uses it (see docs/encoding.md's "Hardware encoder" section). If
+ * mode uses it (see the Encoding wiki page's "Hardware encoder" section). If
  * the hardware ever fails, only that frame pays the up-to-1-second
  * timeout; the software encoder is used from then on. Either
  * way, every frame here should encode successfully - watch the log line

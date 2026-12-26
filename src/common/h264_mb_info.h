@@ -127,7 +127,7 @@ struct MacroblockInfo : MacroblockCoding {
  * StdAllocator<uint8_t> (see ../StdAllocator.h) - exactly like Frame's
  * own Y/U/V planes, so a PSRAM allocator (PSRAMAllocatorESP32<uint8_t>)
  * moves this table's ~38.7KB (at the QVGA default - see
- * docs/memory-budget.md) off internal SRAM along with the picture
+ * the Memory Budget wiki page) off internal SRAM along with the picture
  * buffers, instead of always competing with the rest of the sketch for
  * it. Unlike the old Allocator-template-parameter design, sliceId_
  * (Buffer<int16_t>) and mb_ (Buffer<MacroblockInfo>) both draw from the

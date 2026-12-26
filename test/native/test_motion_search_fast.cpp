@@ -4,7 +4,7 @@
  * h264_macroblock_encode_inter.h's motionSearch16x16Fast() for the
  * mechanism) - the opt-in Diamond Search alternative to the default
  * exhaustive motion search, the "Fast search algorithm" option
- * docs/optimizations.md previously listed as still open.
+ * the Optimizations wiki page previously listed as still open.
  *
  * Checks:
  * 1. Default is Exhaustive (existing behavior/bit-exactness for anyone not
@@ -31,7 +31,7 @@
  *    does. Diamond Search's local hill-climbing can settle in a different
  *    local minimum of that same noisy surface than Exhaustive's global
  *    search does - real, expected, data-dependent divergence (see the
- *    module comment above and docs/optimizations.md), not a defect.
+ *    module comment above and the Optimizations wiki page), not a defect.
  */
 #include <cstdio>
 #include <cstdlib>

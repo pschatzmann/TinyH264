@@ -14,7 +14,7 @@
  * compile-time default - on a plain ESP32 (no PSRAM), QVGA's ~283KB
  * requirement (2 picture buffers + the metadata table) plus this
  * sketch's own display objects exceeded real measured free heap. See
- * docs/memory-budget.md for the full picture-buffer budget model;
+ * the Memory Budget wiki page for the full picture-buffer budget model;
  * decoder.setMaxDimension() in setup() below overrides the project-wide
  * default for this sketch's decoder instance only, at runtime (an
  * alternative to `#define H264_MAX_WIDTH`/`H264_MAX_HEIGHT` before the
@@ -27,7 +27,7 @@
  * satisfy) the same way TinyGPU's own bouncing-ball example does:
  * render/push the screen in small horizontal bands instead of one
  * whole-frame buffer, via TinyH264Decoder::toRGB565()'s windowed
- * overload (see docs/decoding.md).
+ * overload (see the Decoding wiki page).
  *
  *   TFT_MOSI -> GPIO13   TFT_MISO -> GPIO12   TFT_SCLK -> GPIO14
  *   TFT_CS   -> GPIO15   TFT_DC   -> GPIO2    TFT_RST  -> not connected (-1)
@@ -133,7 +133,7 @@ static void clearScreen() {
 }
 
 // Also prints the largest free contiguous block, not just the free-heap
-// total - see docs/memory-budget.md for why that distinction matters.
+// total - see the Memory Budget wiki page for why that distinction matters.
 static void printFreeHeap(const char* label) {
   Serial.print(label);
   Serial.print(": ");

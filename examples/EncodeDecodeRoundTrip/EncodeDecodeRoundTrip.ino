@@ -13,7 +13,7 @@
  * Useful as a real on-device sanity check for anything that changes the
  * encoder or decoder (or, on ESP32-P4, for comparing the hardware
  * encoder path against this same check via
- * TinyH264Encoder::setUseHardware() - see docs/encoding.md's "ESP32-P4
+ * TinyH264Encoder::setUseHardware() - see the Encoding wiki page's "ESP32-P4
  * hardware encoding" section): if this example ever prints FAIL, either
  * the encoder produced a stream this decoder can't parse, or the decoded
  * pixels drifted far enough from the source to indicate a real bug, not
@@ -32,7 +32,7 @@
 // TinyH264Encoder AND a TinyH264Decoder resident at once, which doesn't
 // fit a plain ESP32's DRAM (no PSRAM) at the library's default ceiling.
 // Must come before the TinyH264*.h includes below - see
-// docs/memory-budget.md.
+// the Memory Budget wiki page.
 #define H264_MAX_WIDTH 176
 #define H264_MAX_HEIGHT 144
 #define H264_MAX_REF_FRAMES 1
@@ -51,7 +51,7 @@ static const int kQp = 26;  // fixed QP - no rate control, simplest case
 // PSNR (dB) below which a decoded frame is considered a real mismatch,
 // not just ordinary lossy-compression rounding - chosen well under this
 // project's own measured baseline numbers at QP 26 (I-frames ~38dB,
-// P-frames ~43-45dB, see docs/optimizations.md and this project's own
+// P-frames ~43-45dB, see the Optimizations wiki page and this project's own
 // native encode tests) so it only fires on genuine corruption.
 static const float kMinAcceptablePsnrDb = 25.0f;
 

@@ -28,31 +28,24 @@ Decoding typical video clips, on one core:
 | RP2350 (internal RAM) | 64 fps | 18 fps | too large |
 | STM32H750 | 226 fps | 65 fps | too large |
 
-See the [decoder comparison](docs/decoder-comparison.md) for the details.
+See the [decoder comparison](https://github.com/pschatzmann/TinyH264/wiki/Decoder-Comparison) for the details.
 
 Encoding is much slower: at QCIF the software reaches 5.6 fps on an ESP32-S3 and
 47 fps on an STM32H750, the hardware of the ESP32-P4 1037 fps. See
-[Encoding](docs/encoding.md#performance).
+[Encoding](https://github.com/pschatzmann/TinyH264/wiki/Encoding#performance).
 
 ## Installation
 
 For Arduino, download the repository as a zip file and use *Sketch -> Include
 Library -> Add .ZIP Library*, or clone it into your libraries folder. It can also
 be used with
-[CMake and ESP-IDF](docs/testing.md#using-the-library-in-other-projects).
+[CMake and ESP-IDF](https://github.com/pschatzmann/TinyH264/wiki/Testing#using-the-library-in-other-projects).
 
 ## Documentation
 
-- [Examples](examples): start with [DecodeFromProgmem](examples/DecodeFromProgmem)
-- [Decoding](docs/decoding.md): how to use the decoder
-- [Encoding](docs/encoding.md): how to use the encoder
-- [Memory budget](docs/memory-budget.md): what fits on which board
-- [Preparing input with ffmpeg](docs/preparing-input-with-ffmpeg.md)
-- [Logging and troubleshooting](docs/logging.md)
-- [Scope](docs/scope.md): supported H.264 features
-- [Decoder comparison](docs/decoder-comparison.md)
-- [Optimizations](docs/optimizations.md)
-- [Testing](docs/testing.md)
+See the [wiki](https://github.com/pschatzmann/TinyH264/wiki) for how to use the
+library, and the [examples](examples), starting with
+[DecodeFromProgmem](examples/DecodeFromProgmem).
 
 ## License
 

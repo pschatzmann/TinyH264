@@ -5,7 +5,7 @@
  * examples/EncodeDecodeRoundTrip and examples/EncodeSyntheticFrame,
  * which exercise TinyH264Encoder::setUseHardware() against real silicon
  * and confirm both correctness - PSNR ~48-52dB self-decode - and
- * performance - ~1037fps at QCIF; see docs/encoding.md's "ESP32-P4 hardware
+ * performance - ~1037fps at QCIF; see the Encoding wiki page's "ESP32-P4 hardware
  * encoder" section for the full numbers and the investigation history
  * that led there).
  *

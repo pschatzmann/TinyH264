@@ -61,7 +61,7 @@
  *                   WorkMemoryNone> decoder;
  *
  * See h264_config.h for the resolution/memory budget (H264_MAX_WIDTH/
- * H264_MAX_HEIGHT default to 320x240) and docs/memory-budget.md.
+ * H264_MAX_HEIGHT default to 320x240) and the Memory Budget wiki page.
  */
 
 namespace tinyh264 {
@@ -308,7 +308,7 @@ class TinyH264Decoder {
    * toRGB888()/toYUV420() conversion methods below (both whole-frame and
    * windowed/tiled overloads) - useful when the decoded resolution is
    * smaller than the target display (e.g. decoding at a lower resolution
-   * to fit a memory-constrained board's heap - see docs/memory-budget.md -
+   * to fit a memory-constrained board's heap - see the Memory Budget wiki page -
    * but wanting to fill a bigger physical screen). Does not change how
    * the bitstream is decoded, y()/u()/v()/width()/height()/getY()/getU()/
    * getV() - only the conversion methods' *output* dimensions and pixel

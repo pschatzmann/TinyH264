@@ -29,7 +29,7 @@
  * motionSearch16x16()) - no sub-pel refinement, no fast-search algorithm
  * (diamond/hex/etc) - consistent with this encoder's whole "correctness
  * and simplicity first, not maximal compression efficiency" design
- * center (see docs/encoding.md).
+ * center (see the Encoding wiki page).
  */
 
 namespace tinyh264 {
@@ -97,7 +97,7 @@ inline int sad16x16At(const MbEncodeContext& ctx,
  * window) - see Encoder::setMotionSearchRange()/
  * TinyH264Encoder::setMotionSearchRange() for the public, runtime-
  * configurable entry point. Search cost is O(range^2) ((2*range+1)^2
- * candidates, each a 256-pixel SAD - see docs/optimizations.md's
+ * candidates, each a 256-pixel SAD - see the Optimizations wiki page's
  * "Encoding" chapter for measured numbers): halving `range` roughly
  * quarters the candidate count, at the cost of not finding motion
  * vectors larger than `range` pixels/frame - real motion beyond that
@@ -142,7 +142,7 @@ enum class MotionSearchAlgorithm { Exhaustive, Fast };
  * typical content instead of exhaustive search's `(2*range+1)^2` (289 at
  * the default range=8), at the cost of being a *local* search: it can
  * settle on a locally-good match that isn't the true global-best SAD
- * (data-dependent - see docs/optimizations.md's "Encoding" chapter,
+ * (data-dependent - see the Optimizations wiki page's "Encoding" chapter,
  * "Fast search algorithm" for the original motivation and why this is
  * opt-in, not the default). Same cost function and MV-encoding convention
  * as motionSearch16x16() (a light magnitude bias, quarter-pel output units,

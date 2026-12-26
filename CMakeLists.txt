@@ -28,7 +28,7 @@ project(TinyH264 CXX)
 # add_subdirectory() + target_link_libraries(), (2) building/running the
 # desktop native test suite (test/native/) - this project's correctness
 # oracle, previously only runnable via manual g++ invocations (see
-# docs/testing.md), and (3) - handled by the ESP_PLATFORM
+# the Testing wiki page), and (3) - handled by the ESP_PLATFORM
 # branch above - being consumed as an ESP-IDF component. None of this is
 # needed for, or affects, the Arduino/arduino-cli workflow.
 
