@@ -1,18 +1,22 @@
 #pragma once
-#include <stdint.h>
-#include <array>
-#include <utility>
-#include "../common/Logger.h"
-#include "../common/MemoryResource.h"
+#include "common/h264_frame.h"
+#include "common/h264_mb_info.h"
+#include "common/Logger.h"
+#include "common/h264_work_memory.h"
+#include "common/MemoryResource.h"
+#include "decoder/h264_deblock.h"
+#include "decoder/h264_macroblock.h"
+#include "decoder/h264_macroblock_inter.h"
+#include "decoder/h264_nal.h"
+#include "decoder/h264_row_window.h"
+#include "decoder/h264_slice_header.h"
+#include "decoder/h264_sps_pps.h"
 #include "h264_config.h"
-#include "h264_deblock.h"
-#include "../common/h264_frame.h"
-#include "h264_macroblock.h"
-#include "h264_macroblock_inter.h"
-#include "../common/h264_mb_info.h"
-#include "h264_nal.h"
-#include "h264_slice_header.h"
-#include "h264_sps_pps.h"
+
+#include <array>
+#include <stdint.h>
+#include <string.h>
+#include <utility>
 
 /*
  * Header-only. Top-level decoder: NAL demux -> SPS/PPS -> slice header ->
@@ -58,9 +62,21 @@ enum class DecodeStatus {
  */
 class SoftwareDecoder {
  public:
-  explicit SoftwareDecoder(MemoryResource& memRes)
-      : nalReader_(nalScratch_, sizeof(nalScratch_)),
+  /**
+   * `memRes` provides the picture buffers, `motionComp` selects the motion
+   * compensation implementation (see common/h264_motion.h). Both have to
+   * outlive this object.
+   */
+  explicit SoftwareDecoder(
+      MemoryResource& memRes,
+      MotionCompensation& motionComp = defaultMotionCompensation(),
+      WorkMemory& workMemory = defaultWorkMemory())
+      : memRes_(&memRes),
+        motionComp_(&motionComp),
+        workMemory_(&workMemory),
+        nalReader_(nalScratch_, sizeof(nalScratch_)),
         mbInfo_(memRes),
+        rowWindow_(workMemory),
         curFrame_(memRes),
         refFrames_(makeFrameArray(memRes,
                                    std::make_index_sequence<H264_MAX_REF_FRAMES>{})) {}
@@ -103,6 +119,8 @@ class SoftwareDecoder {
    * at any time, not just before the first decode.
    */
   void setMaxDimension(int maxWidth, int maxHeight) {
+    resetMode();
+    rowWindow_.setMaxWidth(maxWidth);
     maxWidth_ = maxWidth;
     maxHeight_ = maxHeight;
     curFrame_.setMaxDimension(maxWidth, maxHeight);
@@ -197,7 +215,9 @@ class SoftwareDecoder {
    * The most recently completed picture (valid after next() returns
    * DecodeStatus::kOk).
    */
-  const Frame& frame() const { return curFrame_; }
+  const Frame& frame() const {
+    return outputIsReference_ ? refFrames_[0] : curFrame_;
+  }
 
   /**
    * The SPS in effect for the most recently decoded picture's slices
@@ -253,12 +273,14 @@ class SoftwareDecoder {
    * again afterward to start over.
    */
   void end() {
+    resetMode();
     curFrame_.release();
     for (int i = 0; i < H264_MAX_REF_FRAMES; i++) refFrames_[i].release();
     haveSps_ = false;
     havePps_ = false;
     inputExhausted_ = false;
     refFrameCount_ = 0;
+    outputIsReference_ = false;
     sliceCount_ = 0;
     currentSps_ = Sps();
   }
@@ -351,18 +373,32 @@ class SoftwareDecoder {
       }
     }
 
-    if (sh.firstMbInSlice == 0) {
-      if (!mbInfo_.reset(sps.picWidthInMbs, sps.picHeightInMbs)) {
-        H264LOG.error("decodeSlice: mbInfo_.reset(%u,%u) failed",
-                       sps.picWidthInMbs, sps.picHeightInMbs);
-        return DecodeStatus::kAllocationError;
-      }
+    /*
+     * Normally a picture starts with macroblock 0. If that slice got lost,
+     * the first one that did arrive has to start it: curFrame_ is not even
+     * allocated otherwise (or has the wrong size, if the SPS changed).
+     */
+    if (sh.firstMbInSlice == 0 || !pictureInProgress_ ||
+        (windowed_ && (int)sh.firstMbInSlice < nextMb_) ||
+        curFrame_.width != (int)sps.codedWidth ||
+        curFrame_.height != (int)sps.codedHeight) {
+      pictureInProgress_ = false;
       if (!curFrame_.setSize((int)sps.codedWidth, (int)sps.codedHeight)) {
         H264LOG.error("decodeSlice: curFrame_.setSize(%u,%u) failed",
                        sps.codedWidth, sps.codedHeight);
         return DecodeStatus::kAllocationError;
       }
+      selectMode();  // before the reset, as it may replace the table
+      if (!mbInfo_.reset(sps.picWidthInMbs, sps.picHeightInMbs)) {
+        H264LOG.error("decodeSlice: mbInfo_.reset(%u,%u) failed",
+                       sps.picWidthInMbs, sps.picHeightInMbs);
+        return DecodeStatus::kAllocationError;
+      }
+      if (windowed_) rowWindow_.beginPicture(curFrame_.width);
+      nextMb_ = 0;
       sliceCount_ = 0;
+      outputIsReference_ = false;
+      pictureInProgress_ = true;
     }
     int sliceId = sliceCount_++;
 
@@ -372,7 +408,8 @@ class SoftwareDecoder {
     int qpY = sh.sliceQp;
 
     MbDecodeContext ctx;
-    ctx.frame = &curFrame_;
+    ctx.frame = windowed_ ? &rowWindow_.frame() : &curFrame_;
+    ctx.motionComp = motionComp_;
     if (sh.sliceType == kSliceP) {
       /*
        * Default reference picture list (clause 8.2.4.2): refFrames_ is
@@ -389,6 +426,12 @@ class SoftwareDecoder {
     ctx.sliceId = sliceId;
 
     int mbAddr = (int)sh.firstMbInSlice;
+    if (windowed_) {  // otherwise done when the picture is complete
+      while (nextMb_ < mbAddr && nextMb_ < totalMbs) {
+        concealMacroblock(*ctx.frame, nextMb_ % mbWidth, nextMb_ / mbWidth);
+        advanceTo(nextMb_ + 1, pps);
+      }
+    }
     while (mbAddr < totalMbs) {
       if (sh.sliceType == kSliceP) {
         uint32_t skipRun = br2.ue();
@@ -404,6 +447,7 @@ class SoftwareDecoder {
           decodePSkipMacroblock(ctx, qpY);
           tagDeblockParams(ctx, sh);
           mbAddr++;
+          advanceTo(mbAddr, pps);
         }
         if (mbAddr >= totalMbs) break;
         if (skipRun > 0 && !br2.moreRbspData()) break;
@@ -429,13 +473,23 @@ class SoftwareDecoder {
       tagDeblockParams(ctx, sh);
 
       mbAddr++;
+      advanceTo(mbAddr, pps);
       if (mbAddr >= totalMbs) break;
       if (!br2.moreRbspData()) break;
     }
 
     bool pictureComplete = (mbAddr >= totalMbs);
     if (pictureComplete) {
-      deblockPicture(curFrame_, mbInfo_, pps);
+      pictureInProgress_ = false;
+      if (!windowed_) {
+        for (int i = 0; i < totalMbs; i++) {
+          int mbX = i % mbWidth, mbY = i / mbWidth;
+          if (mbInfo_.sliceIdAt(mbX, mbY) < 0) {
+            concealMacroblock(curFrame_, mbX, mbY);
+          }
+        }
+        deblockPicture(curFrame_, mbInfo_, pps);
+      }
       curFrame_.frameNum = sh.frameNum;
       curFrame_.isReference = (nal.refIdc != 0);
       if (curFrame_.isReference) {
@@ -443,40 +497,96 @@ class SoftwareDecoder {
          * Sliding window reference marking (clause 8.2.5.3, default
          * process): insert as the new most-recent entry (index 0),
          * shifting older entries back; if already at the runtime cap,
-         * the oldest (last) entry is evicted first. The shift is done
-         * with std::swap rather than Frame::copyFrom() - Frame's
-         * y/u/v members are Buffer<uint8_t>, so swapping is an O(1)
-         * pointer exchange, not a ~38KB+ memcpy; only the actual new
-         * entry (refFrames_[0] <- curFrame_) needs a real copy, exactly
-         * one per stored reference picture regardless of maxRefFrames_.
+         * the oldest (last) entry is evicted first. Everything is done
+         * with std::swap: Frame's y/u/v members are Buffer<uint8_t>, so
+         * that is an O(1) pointer exchange. The evicted (or not yet used)
+         * buffer ends up as curFrame_, ready for the next picture, and
+         * frame() returns refFrames_[0] from now on. Copying the picture
+         * into its slot instead used to cost ~15% of the decode time on an
+         * ESP32-S3 with the pictures in PSRAM.
          */
         int keep = refFrameCount_ < maxRefFrames_ ? refFrameCount_
                                                     : maxRefFrames_ - 1;
         for (int i = keep; i > 0; i--) {
           std::swap(refFrames_[i], refFrames_[i - 1]);
         }
-        /*
-         * copyFrom() can only fail (out of memory) the first time a given
-         * refFrames_[0] slot is ever populated - once allocated, its
-         * storage is kept for the life of the Decoder (see Buffer::
-         * release()'s only other caller, end()), so ensureAllocated()
-         * inside copyFrom() is a no-op on every later call. Reported as
-         * kAllocationError rather than kOk: curFrame_ itself decoded
-         * successfully, but silently delivering it while failing to
-         * store it as a reference would let a later P-slice reference a
-         * picture that was never actually saved - "detect and reject,
-         * don't guess" (see this file's own DecodeStatus::kUnsupported
-         * policy) applies here too.
-         */
-        if (!refFrames_[0].copyFrom(curFrame_)) {
-          H264LOG.error("decodeSlice: refFrames_[0].copyFrom() failed - picture decoded but not saved as a reference");
-          return DecodeStatus::kAllocationError;
-        }
+        std::swap(refFrames_[0], curFrame_);
+        outputIsReference_ = true;
         refFrameCount_ = keep + 1;
       }
       return DecodeStatus::kOk;
     }
     return DecodeStatus::kNeedMoreData;  // more slices still to come
+  }
+
+  /**
+   * Fills a macroblock that no slice of the current picture covered (a lost
+   * slice) from the most recent reference picture. `dst` itself holds some
+   * older content at that point, as the buffers rotate.
+   */
+  void concealMacroblock(Frame& dst, int mbX, int mbY) {
+    mbInfo_.beginMb(mbX, mbY, -1);
+    const Frame& ref = refFrames_[0];
+    if (refFrameCount_ == 0 || ref.width != curFrame_.width ||
+        ref.height != curFrame_.height) {
+      return;
+    }
+    for (int y = 0; y < 16; y++) {
+      int row = mbY * 16 + y;
+      memcpy(dst.yRow(row) + mbX * 16, ref.yRow(row) + mbX * 16, 16);
+    }
+    for (int y = 0; y < 8; y++) {
+      int row = mbY * 8 + y;
+      memcpy(dst.uRow(row) + mbX * 8, ref.uRow(row) + mbX * 8, 8);
+      memcpy(dst.vRow(row) + mbX * 8, ref.vRow(row) + mbX * 8, 8);
+    }
+  }
+
+  /**
+   * Decides, once the picture buffers are allocated, whether to decode in the
+   * row window or directly in the picture (see h264_row_window.h).
+   */
+  void selectMode() {
+    if (modeSelected_) return;
+    modeSelected_ = true;
+    windowed_ = workMemory_->usefulFor(curFrame_.y());
+    if (!windowed_) return;
+    mbInfo_.setLastRowsOnly(true, *workMemory_);
+    if (rowWindow_.allocate() &&
+        mbInfo_.reset(curFrame_.width / 16, curFrame_.height / 16)) {
+      return;
+    }
+    H264LOG.warn("SoftwareDecoder: not enough work memory, decoding will be slower");
+    leaveWindowMode();
+  }
+
+  /// Back to decoding directly in the picture; also releases the window.
+  void leaveWindowMode() {
+    if (windowed_) mbInfo_.setLastRowsOnly(false, *memRes_);
+    windowed_ = false;
+    rowWindow_.release();
+  }
+
+  /// Forces selectMode() to run again, after a change of the buffers.
+  void resetMode() {
+    leaveWindowMode();
+    modeSelected_ = false;
+    pictureInProgress_ = false;
+  }
+
+  /**
+   * To be called after each macroblock with the address of the next one. In
+   * the row window, a complete row is filtered (one row behind) and written
+   * to the picture.
+   */
+  void advanceTo(int mbAddr, const Pps& pps) {
+    nextMb_ = mbAddr;
+    if (!windowed_ || mbAddr % mbInfo_.mbWidth() != 0) return;
+    int mbY = mbAddr / mbInfo_.mbWidth() - 1;
+    bool last = mbY == mbInfo_.mbHeight() - 1;
+    if (mbY > 0) deblockMbRow(rowWindow_.frame(), mbInfo_, pps, mbY - 1);
+    if (last) deblockMbRow(rowWindow_.frame(), mbInfo_, pps, mbY);
+    rowWindow_.finishRow(curFrame_, mbY, last);
   }
 
   /**
@@ -509,6 +619,9 @@ class SoftwareDecoder {
     return {{((void)Is, Frame(memRes))...}};
   }
 
+  MemoryResource* memRes_;  ///< for the pictures, not owned
+  MotionCompensation* motionComp_;  ///< implementation in use, not owned
+  WorkMemory* workMemory_;  ///< for the row window, not owned
   uint8_t nalScratch_[H264_MAX_NAL_SIZE]; ///< emulation-prevention-stripped scratch for the current NAL
   NalReader nalReader_;                   ///< Annex-B demuxer over the buffer given to setInput()
 
@@ -519,12 +632,22 @@ class SoftwareDecoder {
   bool inputExhausted_ = false; ///< mirrors inputExhausted()
 
   MbInfoTable mbInfo_;  ///< per-picture macroblock metadata (see h264_mb_info.h)
+  RowWindow rowWindow_;  ///< working area, if windowed_
   Frame curFrame_;  ///< picture currently being reconstructed
   /**
    * Stored reference pictures, index 0 = most recently decoded (clause
    * 8.2.5.3 sliding window) - see decodeSlice()'s picture-complete block.
    */
   std::array<Frame, H264_MAX_REF_FRAMES> refFrames_;
+  /**
+   * Where the last completed picture is: false = curFrame_, true =
+   * refFrames_[0] (it was a reference picture, so the buffers got swapped).
+   */
+  bool outputIsReference_ = false;
+  bool modeSelected_ = false;  ///< see selectMode()
+  bool windowed_ = false;      ///< decode in rowWindow_ instead of curFrame_
+  int nextMb_ = 0;  ///< address after the last decoded macroblock
+  bool pictureInProgress_ = false;  ///< curFrame_ is allocated and partly decoded
   int refFrameCount_ = 0;  ///< how many of refFrames_[] are currently valid (0..maxRefFrames_)
   int maxRefFrames_ = H264_MAX_REF_FRAMES;  ///< runtime-active cap, see setMaxRefFrames()
   int sliceCount_ = 0;         ///< slices seen so far in the current picture, doubles as the next sliceId

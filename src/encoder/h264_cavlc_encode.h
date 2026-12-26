@@ -1,7 +1,8 @@
 #pragma once
+#include "common/h264_cavlc_tables.h"
+#include "encoder/h264_bitwriter.h"
+
 #include <stdint.h>
-#include "h264_bitwriter.h"
-#include "../common/h264_cavlc_tables.h"
 
 /*
  * Header-only. CAVLC entropy encoding, ITU-T H.264 clause 9.2
@@ -23,7 +24,7 @@ namespace tinyh264 {
 /**
  * Encodes coeff_token (clause 9.2.1, Table 9-5) for `totalCoeff`/
  * `trailingOnes` - direct table lookup, the inverse of
- * decodeCoeffToken()'s decodeVlc() match. `nC` context selection uses
+ * decodeCoeffToken()'s VlcTable lookup. `nC` context selection uses
  * the same nCToCoeffTokenTable() (h264_cavlc_tables.h) the decoder uses.
  */
 inline void encodeCoeffToken(BitWriter& bw, int nC, uint32_t totalCoeff,
@@ -129,7 +130,7 @@ inline void encodeLevels(BitWriter& bw, uint32_t totalCoeff,
 
 /**
  * Encodes total_zeros (clause 9.2.3, Table 9-7/9-8/9-9a) - direct table
- * lookup, the inverse of decodeTotalZeros()'s decodeVlc() match. Same
+ * lookup, the inverse of decodeTotalZeros()'s VlcTable lookup. Same
  * maxNumCoeff convention as the decoder (16 luma whole 4x4, 15 luma/
  * chroma AC-only, 4 chroma DC). Not called at all when totalCoeff ==
  * maxNumCoeff (implicit zero, matching decodeTotalZeros()'s early exit).
@@ -147,7 +148,7 @@ inline void encodeTotalZeros(BitWriter& bw, uint32_t totalCoeff,
 
 /**
  * Encodes one run_before value (clause 9.2.4, Table 9-10) - direct table
- * lookup, the inverse of decodeRunBefore()'s decodeVlc() match.
+ * lookup, the inverse of decodeRunBefore()'s VlcTable lookup.
  */
 inline void encodeRunBefore(BitWriter& bw, uint32_t zerosLeft,
                              uint32_t runBefore) {

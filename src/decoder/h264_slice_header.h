@@ -1,10 +1,11 @@
 #pragma once
-#include <stdint.h>
-#include "../common/Logger.h"
-#include "h264_bitreader.h"
+#include "common/Logger.h"
+#include "decoder/h264_bitreader.h"
+#include "decoder/h264_nal.h"
+#include "decoder/h264_sps_pps.h"
 #include "h264_config.h"
-#include "h264_nal.h"
-#include "h264_sps_pps.h"
+
+#include <stdint.h>
 
 /*
  * Header-only: slice_header() parsing, spec clause 7.3.3. Only I and P

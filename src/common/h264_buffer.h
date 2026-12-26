@@ -1,8 +1,10 @@
 #pragma once
-#include <stddef.h>
+#include "common/Logger.h"
+#include "common/MemoryResource.h"
+
 #include <new>
-#include "Logger.h"
-#include "MemoryResource.h"
+#include <stddef.h>
+#include <stdint.h>
 
 /*
  * Header-only. Buffer<T>: this project's std::vector replacement
@@ -104,34 +106,50 @@ class Buffer {
   void release() {
     if (data_) {
       for (size_t i = 0; i < size_; i++) data_[i].~T();
-      memRes_->deallocate(reinterpret_cast<uint8_t*>(data_), size_ * sizeof(T));
+      memRes_->deallocate(raw_, size_ * sizeof(T) + kExtraBytes);
+      raw_ = nullptr;
       data_ = nullptr;
       size_ = 0;
     }
   }
 
  private:
+  /**
+   * The storage is aligned to 16 bytes and followed by 32 readable bytes:
+   * the SIMD kernels (h264_pie.h) store to aligned addresses only and load
+   * whole 16-byte groups, which can reach beyond a plane's last sample.
+   * malloc() guarantees less than that, so ask for a bit more and align here.
+   */
+  static constexpr size_t kAlign = 16;
+  static constexpr size_t kExtraBytes = kAlign + 32;
+
   T* tryAllocate(size_t n) {
 #if __cpp_exceptions
     try {
-      return reinterpret_cast<T*>(memRes_->allocate(n * sizeof(T)));
+      raw_ = memRes_->allocate(n * sizeof(T) + kExtraBytes);
     } catch (...) {
-      return nullptr;
+      raw_ = nullptr;
     }
 #else
-    return reinterpret_cast<T*>(memRes_->allocate(n * sizeof(T)));
+    raw_ = memRes_->allocate(n * sizeof(T) + kExtraBytes);
 #endif
+    if (!raw_) return nullptr;
+    uintptr_t p = reinterpret_cast<uintptr_t>(raw_);
+    return reinterpret_cast<T*>((p + kAlign - 1) & ~(uintptr_t)(kAlign - 1));
   }
 
   void moveFrom(Buffer& other) {
+    raw_ = other.raw_;
     data_ = other.data_;
     size_ = other.size_;
     memRes_ = other.memRes_;
+    other.raw_ = nullptr;
     other.data_ = nullptr;
     other.size_ = 0;
   }
 
-  T* data_ = nullptr;
+  uint8_t* raw_ = nullptr;  ///< what the MemoryResource returned
+  T* data_ = nullptr;       ///< raw_, aligned
   size_t size_ = 0;
   MemoryResource* memRes_ = nullptr;
 };

@@ -1,178 +1,116 @@
 # Memory budget
 
-Both `TinyH264Decoder` and `TinyH264Encoder` are sized by default for
-QVGA (320x240) - the budget below applies to *both*, not just the
-decoder, since `TinyH264Encoder` holds its own closed-loop reconstruction
-picture buffer internally (see [Encoding](encoding.md)) with the same
-per-frame cost as the decoder's. Figures below are real `arduino-cli`
-compiles (`esp32:esp32:esp32`), not estimates - an empty sketch alone
-already uses ~22KB of static RAM (Arduino/ESP-IDF framework baseline), so
-that's the floor everything below is measured against:
+How much memory `TinyH264Decoder` and `TinyH264Encoder` need, and what fits on
+which board.
 
-| Object (static RAM, before any picture is actually decoded/encoded) | Cost |
-|---|---|
-| `TinyH264Decoder<>` | ~34KB |
-| `TinyH264Encoder<>` | ~33KB |
-| Both together (e.g. a decode-then-re-encode relay) | ~67KB (purely additive) |
+## Reducing it
 
-Picture buffers (the actual per-frame cost, see below) are *not* part of
-these static figures - they're heap-allocated, and each picture's Y/U/V
-planes are 3 separate allocations rather than one merged buffer, so that
-each individual allocation (largest: the luma plane) stays small enough
-to still find a home even on a heap fragmented by WiFi/BT - see
-`src/h264_config.h` and `src/common/h264_frame.h` for why this matters
-in practice, not just in theory.
+The defaults allow pictures of 320x240 with 3 reference pictures, which needs
+about 500 KB. That is too much for most boards without PSRAM. To reduce it:
 
-**Decoder**: one current + up to `H264_MAX_REF_FRAMES` (default 3)
-reference YUV 4:2:0 frame buffers, each ~115KB at QVGA (76800 Y + 19200 U
-+ 19200 V, 3 separate allocations) - ~460KB total for all 4 by default -
-heap-allocated on first use, on top of the ~34KB static cost (NAL scratch
-buffer, per-macroblock metadata table - the metadata table is also
-heap-allocated, ~40KB at QVGA, included in this ~34KB *static* figure
-only in the sense that it's allocated once and kept resident, same
-allocate-once-not-per-frame idiom as the picture buffers). ~460KB rarely
-fits a plain ESP32's ~320KB total heap - call
-`src/decoder/h264_decoder.h`'s `setMaxRefFrames()` (or the
-`TinyH264Decoder` wrapper of the same name) to lower the *runtime-active*
-reference count below the compile-time `H264_MAX_REF_FRAMES` without
-rebuilding; `setMaxRefFrames(1)` caps it to 2 resident frames (~230KB),
-comfortably fitting a plain ESP32 alongside everything else - see
-`examples/DecodeFromProgmem` for a worked example (each reference picture
-not needed saves ~115KB at QVGA, ~38KB at QCIF).
+1. **`setMaxDimension(width, height)`** with the size you really need. Works for
+   decoder and encoder.
+2. **`setMaxRefFrames(1)`** for the decoder, if the stream uses only one
+   reference picture (encode it with `-x264-params ref=1`; the streams of
+   `TinyH264Encoder` always use one).
+3. **PSRAM**, if the board has it, see
+   [Pictures in PSRAM](decoding.md#pictures-in-psram). The same allocators work
+   for `TinyH264Encoder`.
 
-**Encoder**: two picture buffers - the current reconstruction and the
-single reference frame P-frames motion-compensate against (see
-[Encoding](encoding.md)) - each ~115KB at QVGA, ~230KB total, both
-heap-allocated the first time `encodeFrame()` is called. Both are
-allocated unconditionally on that first call, even for a caller whose
-stream never actually produces a P-frame - a real, if modest,
-inefficiency in exchange for a simple "copy the just-finished picture
-into the reference slot" design rather than a more complex
-buffer-swapping scheme. On top of the heap cost, the ~33KB static cost
-shown above (a slice scratch buffer, sized the same as the decoder's NAL
-scratch buffer, plus the same heap-allocated per-macroblock metadata
-table). The `encodeFrameRgb888()`/`encodeFrameRgb666()`/
-`encodeFrameRgb565()`/`encodeFrameYuv422()` convenience overloads add
-~115KB more at QVGA (~38KB at QCIF), but only if actually called - their
-conversion scratch buffers are heap-allocated lazily on first use (or
-eagerly via `begin(true)` - see below), so a sketch that only calls the
-plain `encodeFrame()` never pays for them.
+Call the first two before decoding or encoding starts. The compile-time defaults
+are in `src/h264_config.h` and can be changed with a `#define` before the
+`#include`.
 
-**Plain-ESP32 QVGA total heap budget, worked example**: decoder with
-`setMaxRefFrames(1)` (~230KB) leaves comfortable headroom against a
-typical ~320-334KB free-heap ESP32 (less once WiFi/BT are active) for
-the ~40KB metadata table, NAL scratch, and whatever else the sketch
-needs (camera driver buffers, network buffers, etc.). Encoder's fixed
-2-buffer design (~230KB, no ref-count knob to turn) is the same
-ballpark. Running *both* decoder and encoder resident at once at QVGA on
-a plain ESP32 (e.g. a decode-transcode-encode relay) is tight even with
-`setMaxRefFrames(1)` - PSRAM (below) is the more comfortable choice for
-that combination.
+## What is needed
 
-**Explicit lifecycle control**: both classes allocate lazily by default
-(as described above - first real encode/decode call), but both also
-expose `begin()`/`end()` if you'd rather control exactly when that
-happens: `begin()` reserves the picture buffers (and, on the encoder
-side, optionally the RGB/YUV422 conversion scratch too - pass
-`begin(true)`) up front instead of waiting for the first call, so an
-allocation failure surfaces deterministically in `setup()` rather than
-mid-stream - as a `false` return (`begin()` on either class now returns
-`bool`) and `Status::kAllocationError`/a `0` `encodeFrame()` return
-thereafter, not a crash - see the note below and `StdAllocator.h`'s file
-comment for the mechanics. `end()` releases everything back to the heap
-and resets the object to a fresh state, for reclaiming that memory before
-doing something else memory-hungry without destructing and reconstructing
-the whole object. Neither is required - the lazy default and the
-destructor's own cleanup are enough for most sketches.
+| What | Size | Where |
+|---|---|---|
+| Decoder object | 34 KB | static |
+| Encoder object | 33 KB | static |
+| Picture buffer | 1.5 bytes per pixel | allocator |
+| Block table | 0.52 bytes per pixel | allocator |
+| Work memory, only with PSRAM | 16 KB for a width of 176, 32 KB for 352, 59 KB for 640 | internal RAM |
+| RGB or YUV 4:2:2 input of the encoder | one more picture buffer | allocator |
+| Hot code | see [below](#code-in-ram) | internal RAM |
 
-**Allocation failure doesn't crash.** Every heap allocation in this
-library - the picture buffers (`Frame`'s Y/U/V planes),
-`MbInfoTable`'s per-macroblock metadata, and the encoder's RGB/YUV422
-scratch buffers alike, `begin()`'s eager path and the lazy first-use path
-alike - goes through `StdAllocator<uint8_t>` (the default `Allocator`,
-see `src/StdAllocator.h`) or `PSRAMAllocatorESP32`, both of which return
-`nullptr` on failure instead of throwing `std::bad_alloc`; that matters
-because many embedded C++ toolchains build with exceptions disabled
-entirely, where a thrown exception would call `std::terminate()`
-regardless of any `try`/`catch`. None of these go through `std::vector`
-either, for the same reason - see `src/common/h264_buffer.h`'s file
-comment for why a null-returning allocator and `std::vector` don't mix
-safely. `TinyH264Decoder::write()`/`decodeNext()` report
-`Status::kAllocationError` (`hasError()` returns `true` for it, the same
-as `kError`/`kUnsupported`); `TinyH264Encoder::encodeFrame()` (and its
-color-format overloads) return `0`, the same convention already used for
-a too-small `dst` buffer or invalid width/height/qp. This is what "the
-QVGA-crash story" referenced below (and in the Estimated-max-resolution
-section) would report today instead of taking the whole sketch down.
+- "Allocator" is the regular heap by default, or PSRAM.
+- Most of the objects' size is a buffer for one NAL unit, `H264_MAX_NAL_SIZE`
+  (32 KB). It can be smaller for small pictures, but it must hold the largest
+  one of the stream.
+- The decoder needs one picture buffer plus one per reference picture. The
+  encoder always needs two.
+- The block table is part of the [work memory](decoding.md#work-memory) if there
+  is one.
 
-See `src/h264_config.h` to change the compile-time
-`H264_MAX_REF_FRAMES`/`H264_MAX_WIDTH`/`H264_MAX_HEIGHT` upper bounds
-(shared by both classes), e.g. to lower resolution back to QCIF for an
-even tighter plain-ESP32 budget, or to raise it further if targeting a
-board with PSRAM (e.g. ESP32-S3) - see the `PSRAMAllocatorESP32` example
-in [Decoding](decoding.md#accessing-pixel-data), which works identically
-for `TinyH264Encoder<PSRAMAllocatorESP32<uint8_t>>`. PSRAM moves *every*
-heap allocation this library makes off the regular heap, via the
-`Allocator` template parameter: the picture buffers, `MbInfoTable`'s
-per-macroblock metadata (~0.516 bytes/pixel, ~38.7KB at QVGA - by far the
-largest of the "static-looking" costs above once resolution grows), and
-the encoder's RGB/YUV422 scratch buffers all follow whichever `Allocator`
-`TinyH264Decoder<Allocator>`/`TinyH264Encoder<Allocator>` was instantiated
-with - passed down at construction as a `MemoryResource` (see
-`src/common/MemoryResource.h`) to the `SoftwareDecoder`/`SoftwareEncoder` each
-one wraps internally.
-Only the NAL/slice scratch buffer (`H264_MAX_NAL_SIZE`, a fixed-size
-array, not a heap allocation at all) and the SPS/PPS tables stay on
-internal SRAM regardless - see the Estimated-max-resolution section
-below for what that leaves as the real ceiling on a PSRAM board.
+Heap needed for picture buffers and block table:
 
-## Estimated max resolution by board
+| Maximum size | Decoder with 1 reference, or encoder | Decoder with 3 references |
+|---|---|---|
+| 176x144 (QCIF) | 87 KB | 161 KB |
+| 256x192 | 169 KB | 313 KB |
+| 320x240 (QVGA) | 264 KB | 489 KB |
+| 352x288 (CIF) | 348 KB | 645 KB |
+| 640x480 (VGA) | 1055 KB | 1955 KB |
 
-Decoder-only budget (`setMaxRefFrames(1)`, i.e. 2 resident picture
-buffers, plus the per-macroblock metadata table: ~3.52 bytes/pixel
-combined), solved for the largest ~4:3, macroblock-aligned (multiple of
-16) resolution that leaves **real safety margin** against each board's
-available heap - not the largest that fits at zero margin, which is a
-mistake this project made once already (see the QVGA-crash story in
-git history/`examples/DecodeToDisplay`'s commits): a resolution that
-"just barely" fits on paper is not safe in practice once fragmentation,
-other libraries, and normal runtime overhead are accounted for.
+The Y, U and V planes of a picture are allocated separately. The largest block
+is therefore only 1 byte per pixel, which helps if WiFi or Bluetooth have
+fragmented the heap.
 
-| Board | Total SRAM | Available heap | Max resolution | Confidence |
-|---|---|---|---|---|
-| ESP32 (no PSRAM) | ~520KB | ~284KB | **256x192** | Measured on real hardware (this project's `DecodeToDisplay` example) |
-| ESP32 with PSRAM† | ~520KB + 2-8MB PSRAM | ~284KB internal | **≥640x480** (VGA) | Stale lower bound, not a re-verified ceiling - see note † |
-| ESP32-S3 (no PSRAM) | ~512KB | ~272KB | **256x192** | Estimated - `arduino-cli` static-RAM report only, not measured free-heap |
-| ESP32-S3 with PSRAM† | ~512KB + 2-8MB PSRAM | ~272KB internal | **≥640x480** (VGA) | Stale lower bound, not a re-verified ceiling - see note † |
-| RP2040 | 264KB | ~219KB | **240x160** (HQVGA) | Estimated - `arduino-cli` report only, no RP2040 hardware tested |
-| RP2350 (Pico 2) | 520KB | ~480KB | **320x240** (QVGA) | Estimated - `arduino-cli` report only, no RP2350 hardware tested |
-| STM32H750VBT6 (WeAct) | 1MB* | ~488KB | **320x240** (QVGA) | Estimated - `arduino-cli` report only, no STM32 hardware tested |
+### Code in RAM
 
-† `PSRAMAllocatorESP32<uint8_t>` (see [Decoding](decoding.md#accessing-pixel-data)) moves every heap allocation this library makes to PSRAM via the `Allocator` template parameter - as of this table's last update, that includes `MbInfoTable` (the per-macroblock metadata table), not just the picture buffers: an earlier version of this library kept `MbInfoTable` hardcoded to internal SRAM regardless of `Allocator` (the same limitation this footnote used to describe); it's now templated on `Allocator` the same way `Frame` is, via `std::allocator_traits`'s rebind mechanism (`sliceId_`/`mb_` need `int16_t`/`MacroblockInfo` allocators, not `uint8_t` - see `src/common/h264_mb_info.h`'s file comment for the mechanics, and `test/native/test_alloc_failure.cpp` for it verified working through the public API, not just compiling). That removes the resolution-scaling internal-SRAM cost (~0.516 bytes/pixel) the VGA figure below was originally derived from, so the real ceiling on a PSRAM board is now dominated by PSRAM capacity itself (typically 2-8MB, vastly more than 2-4 picture buffers plus one metadata table need at any sane resolution) and the small, fixed (not resolution-scaling) internal-SRAM cost of `H264_MAX_NAL_SIZE` (32KB by default) plus the SPS/PPS tables - nothing left on internal SRAM that grows with resolution at all. **The 640x480 (VGA) figure in this table predates that change and is now a stale lower bound, not a re-verified ceiling** - the real number is very likely considerably higher, but this project hasn't measured it and won't publish a guessed replacement (see this file's own opening note: every figure here is either a real `arduino-cli`/hardware measurement or clearly labeled speculative/estimated) - treat VGA as "confirmed to still fit," not "the limit," until someone actually measures higher. RP2040/RP2350/STM32H750 don't get a "with PSRAM" row here because this project doesn't currently implement a PSRAM allocator for those cores - only `PSRAMAllocatorESP32.h` exists today.
+On some chips, the functions that need the most time are placed in RAM, because
+flash is too slow:
 
-\* STM32H750's 1MB SRAM is split across several regions (DTCM, AXI SRAM,
-SRAM1-4); the Arduino core's linker script addresses ~512KB of it as one
-heap-usable pool, which is the figure this table's estimate is based on.
-Its bigger caveat is **flash, not RAM**: only 128KB internal flash (a
-minimal decode-only sketch already uses ~34% of it) - a fuller sketch
-(encode+decode+display together) is unlikely to fit without running code
-from the board's external QSPI flash (XIP), which this project has never
-built or tested against.
+| Chip | RAM for code | Decoding time without it |
+|---|---|---|
+| ESP32-S3 | 47 KB | 2.0 to 2.4 times as long |
+| RP2350 | 45 KB | 2.0 to 2.2 times as long |
+| RP2040 | 17 KB | 1.6 times as long |
+| ESP32 | 14 KB | 1.2 times as long |
 
-**"Available heap" methodology**: for ESP32, this is a real
-`ESP.getFreeHeap()` reading from `examples/DecodeToDisplay` on real
-hardware. For every other board, it's `arduino-cli`'s own
-"leaving N bytes for local variables" static-RAM report for
-`examples/DecodeFromProgmem` (a decode-only sketch) - a real compiler
-output, but not a live free-heap measurement, and it conflates stack and
-heap into one number. Cross-checking the one board with both numbers
-(ESP32: `arduino-cli` estimated ~271KB available, the real device
-measured ~284-293KB) suggests this proxy runs slightly *conservative*
-relative to reality, which is the direction you want an estimate to err
-in - but "estimated" rows in this table have not been run on real
-hardware and should be verified with `arduino-cli`/a real device before
-being relied on, the same way the ESP32 figures in this document were
-established the hard way (see `examples/DecodeToDisplay`'s development
-history for what a `setMaxRefFrames()` oversight or a fragmented-heap
-allocation failure actually looks like at runtime).
+`#define TINYH264_NO_IRAM` before the `#include` turns it off.
 
+On the ESP32 this uses the separate instruction RAM, which can't hold pictures
+anyway. A sketch with WiFi, classic Bluetooth, decoder and encoder has about 6 KB
+of its 128 KB left. If the linker reports that `iram0_0_seg` overflowed, use
+`TINYH264_NO_IRAM`.
+
+## What fits on which board
+
+For decoding with one reference picture:
+
+| Board | Largest size | How do we know |
+|---|---|---|
+| ESP32 | 256x192 | runs (`examples/DecodeToDisplay`), leaves about 110 KB |
+| ESP32-S3 without PSRAM | 256x192 | estimated |
+| ESP32, ESP32-S3 or ESP32-P4 with PSRAM | at least 640x480 | runs, larger sizes not tested |
+| RP2040 (Pico) | 240x160 | estimated; 176x144 runs and leaves about 111 KB |
+| RP2350 (Pico 2) | 352x288 | runs |
+| RP2350 with PSRAM | at least 640x480 | runs with 8 MB PSRAM, larger sizes not tested |
+| STM32H750 | 352x288 | runs |
+
+- **Leave some memory free.** 320x240 fits an ESP32 on paper, but failed in
+  practice once a display library was added.
+- With PSRAM, the speed is the limit and not the memory, see
+  [Performance](../README.md#performance).
+- **Decoder and encoder together** need the sum of both. An ESP32 can do this
+  for 176x144 (`examples/EncodeDecodeRoundTrip`). An RP2040 can't, but 128x96
+  works.
+- **The STM32H750 has only 128 KB of flash.** Decoder or encoder fit, but not
+  both: `examples/EncodeDecodeRoundTrip` is about 11 KB too large. The library
+  always compiles itself with `-O3`, by a `#pragma` at the end of
+  `src/h264_config.h`. With `-Os` instead, the example takes 67 KB and works.
+  How much slower that is wasn't measured.
+
+## When memory is allocated
+
+Both classes allocate their buffers when they process the first picture, and keep
+them. Nothing is allocated per picture.
+
+Call `begin()` to allocate them earlier, e.g. in `setup()`. It returns `false` if
+there isn't enough memory. `begin(true)` of the encoder includes the buffer for
+RGB and YUV 4:2:2 input. `end()` releases everything and resets the object.
+
+If there isn't enough memory, nothing crashes: the decoder reports
+`kAllocationError`, and `encodeFrame()` returns 0. See
+[Allocation failure handling](decoding.md#allocation-failure-handling).

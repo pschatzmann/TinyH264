@@ -1,14 +1,16 @@
 #pragma once
+#include "common/h264_frame.h"
+#include "common/h264_intra_pred.h"
+#include "common/h264_mb_info.h"
+#include "common/h264_motion_default.h"  // MotionCompensation
+#include "common/h264_tables.h"
+#include "common/h264_transform.h"
+#include "encoder/h264_bitwriter.h"
+#include "encoder/h264_cavlc_encode.h"
+#include "encoder/h264_forward_transform.h"
+
 #include <stdint.h>
 #include <stdlib.h>  // abs()
-#include "h264_bitwriter.h"
-#include "h264_cavlc_encode.h"
-#include "h264_forward_transform.h"
-#include "../common/h264_frame.h"
-#include "../common/h264_intra_pred.h"
-#include "../common/h264_mb_info.h"
-#include "../common/h264_tables.h"
-#include "../common/h264_transform.h"
 
 /*
  * Header-only. macroblock_layer() encoding for I_16x16 macroblocks only
@@ -53,6 +55,7 @@ namespace tinyh264 {
  */
 struct MbEncodeContext {
   Frame* frame;
+  MotionCompensation* motionComp = &defaultMotionCompensation();
   MbInfoTable* mbInfo;
   int chromaQpIndexOffset;
   int sliceId;

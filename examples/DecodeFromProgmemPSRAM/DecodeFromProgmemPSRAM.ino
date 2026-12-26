@@ -1,8 +1,9 @@
 /*
  * TinyH264Decoder + PSRAM example: identical to DecodeFromProgmem, except
  * the decoder's picture buffers are allocated from PSRAM instead of the
- * regular heap, via PSRAMAllocatorESP32. Requires a board with PSRAM
- * (e.g. most ESP32-S3 modules) and PSRAM enabled in the board config -
+ * regular heap, via PSRAMAllocator, which is PSRAMAllocatorESP32 or
+ * PSRAMAllocatorRP2350. Requires a board with PSRAM
+ * (e.g. most ESP32-S3 modules, or an RP2350 board with PSRAM) and PSRAM enabled in the board config -
  * on a plain ESP32 without PSRAM, use TinyH264Decoder<> (see
  * DecodeFromProgmem) instead.
  *
@@ -22,7 +23,15 @@
 
 using namespace tinyh264;
 
-TinyH264Decoder<PSRAMAllocatorESP32<uint8_t>> decoder;
+#if defined(ESP32)
+static unsigned freeHeap() { return ESP.getFreeHeap(); }
+static unsigned freePsram() { return ESP.getFreePsram(); }
+#else  // RP2350, arduino-pico core
+static unsigned freeHeap() { return rp2040.getFreeHeap(); }
+static unsigned freePsram() { return rp2040.getFreePSRAMHeap(); }
+#endif
+
+TinyH264Decoder<PSRAMAllocator<uint8_t>> decoder;
 int frameCount = 0;
 
 /*
@@ -43,7 +52,7 @@ static uint64_t totalDecodeUs = 0;
 static uint32_t minFrameUs = 0xFFFFFFFF;
 static uint32_t maxFrameUs = 0;
 
-static uint32_t averageLuma(const TinyH264Decoder<PSRAMAllocatorESP32<uint8_t>>& d) {
+static uint32_t averageLuma(const TinyH264Decoder<PSRAMAllocator<uint8_t>>& d) {
   uint64_t sum = 0;
   int w = d.width(), h = d.height();
   for (int row = 0; row < h; row++) {
@@ -53,7 +62,7 @@ static uint32_t averageLuma(const TinyH264Decoder<PSRAMAllocatorESP32<uint8_t>>&
   return (uint32_t)(sum / ((uint32_t)w * h));
 }
 
-void onFrame(TinyH264Decoder<PSRAMAllocatorESP32<uint8_t>>& d, void* /*userData*/) {
+void onFrame(TinyH264Decoder<PSRAMAllocator<uint8_t>>& d, void* /*userData*/) {
   uint32_t frameUs = micros() - checkpointUs;
   frameCount++;
 
@@ -91,10 +100,10 @@ void setup() {
   while (!Serial) delay(10);
   Serial.println("TinyH264Decoder DecodeFromProgmemPSRAM example");
   Serial.print("Free heap before decode: ");
-  Serial.print(ESP.getFreeHeap());
+  Serial.print(freeHeap());
   Serial.println(" bytes");
   Serial.print("Free PSRAM before decode: ");
-  Serial.print(ESP.getFreePsram());
+  Serial.print(freePsram());
   Serial.println(" bytes");
 
   decoder.setCallback(onFrame);
@@ -107,7 +116,7 @@ void setup() {
     decoder.write(clipBuf, kTestClipSize);
     if (decoder.hasError()) {
       Serial.println(decoder.lastStatus() ==
-                              TinyH264Decoder<PSRAMAllocatorESP32<uint8_t>>::Status::kUnsupported
+                              TinyH264Decoder<PSRAMAllocator<uint8_t>>::Status::kUnsupported
                           ? "Decoder: unsupported stream feature"
                           : "Decoder: bitstream error");
       break;
@@ -125,8 +134,8 @@ void setup() {
         1000000.0f / minFrameUs, (unsigned long)maxFrameUs,
         1000000.0f / maxFrameUs);
   }
-  Serial.printf("Free heap after decode: %u bytes\n", ESP.getFreeHeap());
-  Serial.printf("Free PSRAM after decode: %u bytes\n", ESP.getFreePsram());
+  Serial.printf("Free heap after decode: %u bytes\n", freeHeap());
+  Serial.printf("Free PSRAM after decode: %u bytes\n", freePsram());
 }
 
 void loop() {

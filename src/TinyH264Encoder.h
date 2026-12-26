@@ -1,13 +1,15 @@
 #pragma once
-#include <cstring>
-
 #include "common/MemoryResource.h"
-#include "StdAllocator.h"
 #include "encoder/h264_encoder.h"
 #include "encoder/h264_hw_encoder_p4.h"
+#include "StdAllocator.h"
 #ifdef ESP32
 #include "PSRAMAllocatorESP32.h"
+#elif defined(RP2350_PSRAM_CS)
+#include "PSRAMAllocatorRP2350.h"
 #endif
+
+#include <cstring>
 
 // TinyH264Encoder: a minimal, header-only H.264 Baseline Profile (CAVLC)
 // encoder for microcontrollers, matching TinyH264Decoder's own scope and
@@ -67,6 +69,14 @@
 // encodeFrame() (and its color-format overloads) or from begin(),
 // instead of crashing - see StdAllocator.h's file comment.
 //
+// The MotionCompensation template parameter selects the implementation of the
+// motion compensation (common/h264_motion.h). The default is the fastest one
+// for the chip: MotionCompensationS3/-P4 (SIMD) on an ESP32-S3/-P4,
+// MotionCompensationWord (4 pixels at a time in 32-bit registers) on the
+// others. The encoded stream is the same.
+// To use the portable one on these as well:
+//   TinyH264Encoder<StdAllocator<uint8_t>, MotionCompensationCpp> encoder;
+//
 // See h264_config.h for the resolution budget (H264_MAX_WIDTH/
 // H264_MAX_HEIGHT, shared with TinyH264Decoder).
 
@@ -88,7 +98,8 @@ namespace tinyh264 {
  * implementation - so this class only ever needs to forward calls
  * straight through, regardless of which concrete type it holds.
  */
-template <typename Allocator = StdAllocator<uint8_t>>
+template <typename Allocator = StdAllocator<uint8_t>,
+          typename MotionComp = DefaultMotionCompensation>
 class TinyH264Encoder {
  public:
   /**
@@ -102,7 +113,8 @@ class TinyH264Encoder {
    * before this constructor existed.
    */
   TinyH264Encoder(int width = 0, int height = 0, int keyframeInterval = 0)
-      : concreteEncoder_(memRes_, width, height, keyframeInterval) {}
+      : concreteEncoder_(memRes_, width, height, keyframeInterval,
+                         motionComp_) {}
 
   /**
    * True if this build can actually use ESP32-P4's dedicated hardware
@@ -141,9 +153,9 @@ class TinyH264Encoder {
    * - `setQp()` sets the one fixed QP used for the whole stream - the
    *   hardware driver doesn't support `setTargetBitrate()`-style rate
    *   control in this version (unlike the software path, there's no
-   *   `-1`/auto sentinel; hardware mode requires an explicit `setQp()`
-   *   call with a real 0-51 value, and fails cleanly - `encodeFrame()`
-   *   returning 0 - if none was ever given).
+   *   `-1`/auto sentinel; the hardware is only used after an explicit
+   *   `setQp()` call with a real 0-51 value, until then the software
+   *   encoder is).
    * - `setKeyframeInterval()` becomes the hardware's own GOP size.
    * - `setMotionSearchRange()`/`setMotionSearchAlgorithm()`/
    *   `setAllOptimizationsActive()`/`setTargetBitrate()` are software-
@@ -325,9 +337,8 @@ class TinyH264Encoder {
    * use - see SoftwareEncoder::setQp()'s own comment (default -1: rate
    * control via setTargetBitrate()). In hardware mode (see
    * setUseHardware()), `qp` is the one fixed QP used for the whole
-   * stream - hardware mode has no rate-control sentinel, so a negative
-   * `qp` there makes encodeFrame() fail (return 0) until a real 0-51
-   * value is set.
+   * stream - it has no rate control, so with a negative `qp` the
+   * software encoder is used.
    */
   void setQp(int qp) { concreteEncoder_.setQp(qp); }
 
@@ -465,6 +476,7 @@ class TinyH264Encoder {
   // order, and concreteEncoder_ needs memRes_ already constructed to
   // build from.
   AllocatorMemoryResource<Allocator> memRes_;
+  MotionComp motionComp_;
   // Every public method above calls straight into this one instance -
   // no separate SoftwareEncoder/HwEncoderP4 pair and no pointer
   // indirection to pick between them, since only one concrete type is

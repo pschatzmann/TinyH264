@@ -1,11 +1,12 @@
 #pragma once
+#include "common/h264_motion.h"
+#include "common/h264_mv_predict.h"
+#include "common/h264_tables.h"
+#include "common/Logger.h"
+#include "decoder/h264_bitreader.h"
+#include "decoder/h264_macroblock.h"  // shared helpers: lumaNeighborNnz, decodeLumaBlockFull, etc.
+
 #include <stdint.h>
-#include "../common/Logger.h"
-#include "h264_bitreader.h"
-#include "h264_macroblock.h"  // shared helpers: lumaNeighborNnz, decodeLumaBlockFull, etc.
-#include "../common/h264_motion.h"
-#include "../common/h264_mv_predict.h"
-#include "../common/h264_tables.h"
 
 /*
  * Header-only. P-slice (Inter) macroblock_layer() decode: mb_type/
@@ -39,16 +40,16 @@ inline void motionCompensatePartition(MbDecodeContext& ctx, int bx, int by,
   const Frame& ref = *ctx.refList[refIdx];
   int px = ctx.mbX * 16 + bx * 4, py = ctx.mbY * 16 + by * 4;
   int w = pw * 4, h = ph * 4;
-  motionCompLuma(ctx.frame->yRow(py) + px, ctx.frame->strideY, ref,
+  ctx.motionComp->luma(ctx.frame->yRow(py) + px, ctx.frame->strideY, ref,
                  px, py, w, h, mvX, mvY);
 
   int cpx = ctx.mbX * 8 + bx * 2, cpy = ctx.mbY * 8 + by * 2;
   int cw = pw * 2, ch = ph * 2;
-  motionCompChroma(ctx.frame->uRow(cpy) + cpx, ctx.frame->strideC,
+  ctx.motionComp->chroma(ctx.frame->uRow(cpy) + cpx, ctx.frame->strideC,
                     ref.u(), ref.strideC,
                     ref.width / 2, ref.height / 2, cpx,
                     cpy, cw, ch, mvX, mvY);
-  motionCompChroma(ctx.frame->vRow(cpy) + cpx, ctx.frame->strideC,
+  ctx.motionComp->chroma(ctx.frame->vRow(cpy) + cpx, ctx.frame->strideC,
                     ref.v(), ref.strideC,
                     ref.width / 2, ref.height / 2, cpx,
                     cpy, cw, ch, mvX, mvY);
@@ -64,9 +65,8 @@ inline void motionCompensatePartition(MbDecodeContext& ctx, int bx, int by,
  * unavailable or uses refIdx 0 with a zero MV) and performs full-MB
  * motion compensation with no residual.
  */
-inline void decodePSkipMacroblock(MbDecodeContext& ctx, int qpY) {
+TINYH264_WARM void decodePSkipMacroblock(MbDecodeContext& ctx, int qpY) {
   MacroblockInfo& mb = ctx.mbInfo->at(ctx.mbX, ctx.mbY);
-  mb = MacroblockInfo();
   mb.type = kMbPSkip;
   mb.qpY = (int8_t)qpY;
 
@@ -148,11 +148,10 @@ inline bool decodeRefIdx(BitReader& br, int numActiveRefs, int8_t* outRefIdx) {
  * inside a P slice" case (mb_type >= 5). `*qpY` is the running QP,
  * updated in place; `result` reports unsupported-feature/error status.
  */
-inline bool decodeMacroblockInter(BitReader& br, MbDecodeContext& ctx,
-                                   int* qpY, MacroblockDecodeResult* result) {
+TINYH264_WARM bool decodeMacroblockInter(BitReader& br, MbDecodeContext& ctx,
+                                        int* qpY, MacroblockDecodeResult* result) {
   *result = MacroblockDecodeResult();
   MacroblockInfo& mb = ctx.mbInfo->at(ctx.mbX, ctx.mbY);
-  mb = MacroblockInfo();
   mb.type = kMbInter;
 
   uint32_t mbTypeRaw = br.ue();
@@ -178,7 +177,7 @@ inline bool decodeMacroblockInter(BitReader& br, MbDecodeContext& ctx,
     int bx, by, pw, ph, dirSide;
     int8_t refIdx;
   };
-  Part parts[4];
+  Part parts[16];  // worst case: P_8x8 with four 4x4 sub-partitions each
   int numParts = 0;
 
   if (mbTypeRaw == kPL0_16x16) {
@@ -318,57 +317,14 @@ inline bool decodeMacroblockInter(BitReader& br, MbDecodeContext& ctx,
     return false;
   }
 
-  for (int blk = 0; blk < 16; blk++) {
-    int quadrant = blk / 4;
-    if (mb.cbpLuma & (1 << quadrant)) {
+  // nnz[] of blocks which aren't coded stays 0, as set by beginMb()
+  for (int quadrant = 0; quadrant < 4; quadrant++) {
+    if ((mb.cbpLuma & (1 << quadrant)) == 0) continue;
+    for (int blk = quadrant * 4; blk < quadrant * 4 + 4; blk++) {
       if (!decodeLumaBlockFull(br, ctx, blk, qp)) return false;
-    } else {
-      mb.nnz[blk] = 0;
     }
   }
-
-  int cQp = chromaQp(qp, ctx.pps->chromaQpIndexOffset);
-  int32_t cbDc[4] = {0, 0, 0, 0};
-  int32_t crDc[4] = {0, 0, 0, 0};
-  if (mb.cbpChroma >= 1) {
-    for (int plane = 0; plane < 2; plane++) {
-      int32_t coeff[4];
-      uint32_t totalCoeff = 0;
-      if (!residualBlockCavlc(br, -1, 4, coeff, &totalCoeff)) {
-        H264LOG.error("decodeMacroblockInter: CAVLC chroma DC decode failed at mb(%d,%d) plane=%d",
-                       ctx.mbX, ctx.mbY, plane);
-        return false;
-      }
-      int32_t* dst = plane == 0 ? cbDc : crDc;
-      dst[0] = coeff[0];
-      dst[1] = coeff[1];
-      dst[2] = coeff[2];
-      dst[3] = coeff[3];
-      hadamard2x2(dst);
-      dequantChromaDC2x2(dst, cQp);
-    }
-  }
-  for (int plane = 0; plane < 2; plane++) {
-    const int32_t* dc = plane == 0 ? cbDc : crDc;
-    for (int cy = 0; cy < 2; cy++) {
-      for (int cx = 0; cx < 2; cx++) {
-        int32_t dcVal = dc[cy * 2 + cx];
-        if (mb.cbpChroma >= 2) {
-          if (!decodeChromaBlockAc(br, ctx, plane, cx, cy, cQp, dcVal))
-            return false;
-        } else {
-          int32_t block[16] = {0};
-          block[0] = dcVal;
-          idct4x4(block);
-          int px = ctx.mbX * 8 + cx * 4, py = ctx.mbY * 8 + cy * 4;
-          uint8_t* planeBuf = plane == 0 ? ctx.frame->u() : ctx.frame->v();
-          addResidual4x4(planeBuf + (size_t)py * ctx.frame->strideC + px,
-                          ctx.frame->strideC, block);
-          mb.nnz[16 + plane * 4 + cy * 2 + cx] = 0;
-        }
-      }
-    }
-  }
+  if (!decodeChromaResidual(br, ctx, mb, qp)) return false;
 
   if (br.error()) {
     H264LOG.error("decodeMacroblockInter: bitstream error at end of macroblock at mb(%d,%d)",

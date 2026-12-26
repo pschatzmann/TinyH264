@@ -1,18 +1,21 @@
 #pragma once
+#include "common/h264_frame.h"
+#include "common/h264_intra_pred.h"
+#include "common/h264_mb_info.h"
+#include "common/h264_motion_default.h"  // MotionCompensation
+#include "common/h264_tables.h"
+#include "common/h264_transform.h"
+#include "common/Logger.h"
+#include "decoder/h264_bitreader.h"
+#include "decoder/h264_cavlc.h"
+#include "decoder/h264_slice_header.h"
+#include "decoder/h264_sps_pps.h"
+
 #include <stdint.h>
+#include <string.h>
 #ifdef TINYH264_DEBUG_MB
 #include <stdio.h>
 #endif
-#include "../common/Logger.h"
-#include "h264_bitreader.h"
-#include "h264_cavlc.h"
-#include "../common/h264_frame.h"
-#include "../common/h264_intra_pred.h"
-#include "../common/h264_mb_info.h"
-#include "h264_slice_header.h"
-#include "h264_sps_pps.h"
-#include "../common/h264_tables.h"
-#include "../common/h264_transform.h"
 
 /*
  * Header-only. macroblock_layer() for I slices (I_4x4, I_16x16, I_PCM),
@@ -62,6 +65,7 @@ struct MbDecodeContext {
    */
   const Frame* refList[H264_MAX_REF_FRAMES] = {nullptr};
   int numActiveRefs = 0;
+  MotionCompensation* motionComp = &defaultMotionCompensation();
   MbInfoTable* mbInfo;
   const Sps* sps;
   const Pps* pps;
@@ -70,11 +74,44 @@ struct MbDecodeContext {
 };
 
 /**
+ * Scales and inverse-transforms one 4x4 block and adds it to the prediction
+ * in dst. `coeff` is in scan order, starting at scan position `first`: 0 for
+ * whole blocks, 1 for AC-only blocks, whose already scaled DC value is `dc`.
+ */
+TINYH264_HOT void reconstructBlock4x4(uint8_t* dst, int stride,
+                                       const int32_t* coeff, int first, int qp,
+                                       int32_t dc) {
+  // dequant4x4() for the few coefficients that aren't zero
+  const uint8_t* norm = kNormAdjust4x4[qp % 6];
+  const int shift = qp / 6;
+  int32_t block[16] = {0};
+  if (first == 0) {
+    dc = coeff[0] * norm[0] * (1 << shift);
+    coeff++;
+  }
+  block[0] = dc;
+  int32_t anyAc = 0;
+  for (int k = 1; k < 16; k++) {
+    int32_t c = *coeff++;
+    if (c == 0) continue;
+    anyAc = 1;
+    int pos = kZigZag4x4[k];
+    int positionClass = (pos & 1) + ((pos >> 2) & 1);
+    block[pos] = c * norm[positionClass] * (1 << shift);
+  }
+  if (anyAc) {
+    idct4x4Add(dst, stride, block);
+  } else {
+    addDcResidual4x4(dst, stride, dc);
+  }
+}
+
+/**
  * Decodes one 4x4 luma block's residual (full 16 coeffs incl. DC, I_4x4/
  * Inter case - clause 8.5.9 dequant then 8.5.12.2 inverse transform) and
  * adds it to the already-predicted pixels at the block's position.
  */
-inline bool decodeLumaBlockFull(BitReader& br, MbDecodeContext& ctx,
+TINYH264_WARM bool decodeLumaBlockFull(BitReader& br, MbDecodeContext& ctx,
                                  int blkIdx, int qp) {
   int bx = kBlk4x4X[blkIdx], by = kBlk4x4Y[blkIdx];
   int nA = lumaNeighborNnz(ctx, bx, by, -1, 0);
@@ -99,13 +136,11 @@ inline bool decodeLumaBlockFull(BitReader& br, MbDecodeContext& ctx,
   }
 #endif
 
-  int32_t block[16] = {0};
-  for (int k = 0; k < 16; k++) block[kZigZag4x4[k]] = coeff[k];
-  dequant4x4(block, qp, false);
-  idct4x4(block);
+  if (totalCoeff == 0) return true;  // no residual
 
   int px = ctx.mbX * 16 + bx * 4, py = ctx.mbY * 16 + by * 4;
-  addResidual4x4(ctx.frame->yRow(py) + px, ctx.frame->strideY, block);
+  reconstructBlock4x4(ctx.frame->yRow(py) + px, ctx.frame->strideY, coeff, 0,
+                      qp, 0);
   return true;
 }
 
@@ -115,7 +150,7 @@ inline bool decodeLumaBlockFull(BitReader& br, MbDecodeContext& ctx,
  * clause 8.5.6) and adds it, using the given already Hadamard-transformed
  * and dequantized DC value at raster position 0.
  */
-inline bool decodeLumaBlockAc(BitReader& br, MbDecodeContext& ctx,
+TINYH264_WARM bool decodeLumaBlockAc(BitReader& br, MbDecodeContext& ctx,
                                int blkIdx, int qp, int32_t dcValue) {
   int bx = kBlk4x4X[blkIdx], by = kBlk4x4Y[blkIdx];
   int nA = lumaNeighborNnz(ctx, bx, by, -1, 0);
@@ -131,14 +166,13 @@ inline bool decodeLumaBlockAc(BitReader& br, MbDecodeContext& ctx,
   }
   ctx.mbInfo->at(ctx.mbX, ctx.mbY).nnz[blkIdx] = (uint8_t)totalCoeff;
 
-  int32_t block[16] = {0};
-  for (int k = 0; k < 15; k++) block[kZigZag4x4[k + 1]] = coeff[k];
-  dequant4x4(block, qp, true);
-  block[0] = dcValue;
-  idct4x4(block);
-
   int px = ctx.mbX * 16 + bx * 4, py = ctx.mbY * 16 + by * 4;
-  addResidual4x4(ctx.frame->yRow(py) + px, ctx.frame->strideY, block);
+  uint8_t* dst = ctx.frame->yRow(py) + px;
+  if (totalCoeff == 0) {
+    addDcResidual4x4(dst, ctx.frame->strideY, dcValue);
+    return true;
+  }
+  reconstructBlock4x4(dst, ctx.frame->strideY, coeff, 1, qp, dcValue);
   return true;
 }
 
@@ -148,7 +182,7 @@ inline bool decodeLumaBlockAc(BitReader& br, MbDecodeContext& ctx,
  * transformed and dequantized chroma DC value at raster position 0
  * (clause 8.5.11), and adds it on top of the already-predicted samples.
  */
-inline bool decodeChromaBlockAc(BitReader& br, MbDecodeContext& ctx,
+TINYH264_WARM bool decodeChromaBlockAc(BitReader& br, MbDecodeContext& ctx,
                                  int plane, int cx, int cy, int chromaQp,
                                  int32_t dcValue) {
   int nA = chromaNeighborNnz(ctx, plane, cx, cy, -1, 0);
@@ -165,16 +199,53 @@ inline bool decodeChromaBlockAc(BitReader& br, MbDecodeContext& ctx,
   ctx.mbInfo->at(ctx.mbX, ctx.mbY).nnz[16 + plane * 4 + cy * 2 + cx] =
       (uint8_t)totalCoeff;
 
-  int32_t block[16] = {0};
-  for (int k = 0; k < 15; k++) block[kZigZag4x4[k + 1]] = coeff[k];
-  dequant4x4(block, chromaQp, true);
-  block[0] = dcValue;
-  idct4x4(block);
-
   int px = ctx.mbX * 8 + cx * 4, py = ctx.mbY * 8 + cy * 4;
-  uint8_t* planeBuf = plane == 0 ? ctx.frame->u() : ctx.frame->v();
-  addResidual4x4(planeBuf + (size_t)py * ctx.frame->strideC + px,
-                 ctx.frame->strideC, block);
+  uint8_t* dst = (plane == 0 ? ctx.frame->uRow(py) : ctx.frame->vRow(py)) + px;
+  if (totalCoeff == 0) {
+    addDcResidual4x4(dst, ctx.frame->strideC, dcValue);
+    return true;
+  }
+  reconstructBlock4x4(dst, ctx.frame->strideC, coeff, 1, chromaQp, dcValue);
+  return true;
+}
+
+/**
+ * Decodes the chroma residual of an Intra or Inter macroblock, as told by
+ * mb.cbpChroma, and adds it to the prediction. `qpY` is the luma QP. The
+ * macroblock's nnz[] must still be 0, see MbInfoTable::beginMb().
+ */
+TINYH264_WARM bool decodeChromaResidual(BitReader& br, MbDecodeContext& ctx,
+                                       const MacroblockInfo& mb, int qpY) {
+  if (mb.cbpChroma == 0) return true;
+  int cQp = chromaQp(qpY, ctx.pps->chromaQpIndexOffset);
+  int32_t dc[2][4];
+  for (int plane = 0; plane < 2; plane++) {
+    uint32_t totalCoeff = 0;
+    if (!residualBlockCavlc(br, -1, 4, dc[plane], &totalCoeff)) {
+      H264LOG.error("decodeChromaResidual: CAVLC chroma DC decode failed at mb(%d,%d) plane=%d",
+                     ctx.mbX, ctx.mbY, plane);
+      return false;
+    }
+    if (totalCoeff == 0) continue;
+    hadamard2x2(dc[plane]);
+    dequantChromaDC2x2(dc[plane], cQp);
+  }
+  const int stride = ctx.frame->strideC;
+  for (int plane = 0; plane < 2; plane++) {
+    uint8_t* pixels = (plane == 0 ? ctx.frame->uRow(ctx.mbY * 8)
+                                  : ctx.frame->vRow(ctx.mbY * 8)) +
+                      ctx.mbX * 8;
+    for (int blk = 0; blk < 4; blk++) {
+      int cx = blk & 1, cy = blk >> 1;
+      if (mb.cbpChroma >= 2) {
+        if (!decodeChromaBlockAc(br, ctx, plane, cx, cy, cQp, dc[plane][blk]))
+          return false;
+      } else {
+        addDcResidual4x4(pixels + cy * 4 * stride + cx * 4, stride,
+                         dc[plane][blk]);
+      }
+    }
+  }
   return true;
 }
 
@@ -209,12 +280,12 @@ inline bool decodeChromaBlockAc(BitReader& br, MbDecodeContext& ctx,
  * PPS transform_8x8_mode, an out-of-range mb_type, etc.) - an actual
  * bitstream error is instead signaled by a `false` return.
  */
-inline bool decodeMacroblockIntraWithType(BitReader& br, MbDecodeContext& ctx,
-                                           uint32_t mbTypeRaw, int* qpY,
-                                           MacroblockDecodeResult* result) {
+TINYH264_WARM bool decodeMacroblockIntraWithType(BitReader& br,
+                                                MbDecodeContext& ctx,
+                                                uint32_t mbTypeRaw, int* qpY,
+                                                MacroblockDecodeResult* result) {
   *result = MacroblockDecodeResult();
   MacroblockInfo& mb = ctx.mbInfo->at(ctx.mbX, ctx.mbY);
-  mb = MacroblockInfo();
 
   bool leftAvail = ctx.mbInfo->leftAvailable(ctx.mbX, ctx.mbY, ctx.sliceId);
   bool topAvail = ctx.mbInfo->topAvailable(ctx.mbX, ctx.mbY, ctx.sliceId);
@@ -241,7 +312,7 @@ inline bool decodeMacroblockIntraWithType(BitReader& br, MbDecodeContext& ctx,
       uint8_t* row = ctx.frame->vRow(cpy + y) + cpx;
       for (int x = 0; x < 8; x++) row[x] = (uint8_t)br.u(8);
     }
-    for (int i = 0; i < 24; i++) mb.nnz[i] = 16;
+    memset(mb.nnz, 16, sizeof(mb.nnz));
     mb.qpY = 0;
     *qpY = 0;
     if (br.error()) {
@@ -379,12 +450,8 @@ inline bool decodeMacroblockIntraWithType(BitReader& br, MbDecodeContext& ctx,
          * No AC data coded: still need to add the (possibly nonzero) DC
          * term to the prediction.
          */
-        int32_t block[16] = {0};
-        block[0] = dc;
-        idct4x4(block);
         int px = ctx.mbX * 16 + bx * 4, py = ctx.mbY * 16 + by * 4;
-        addResidual4x4(ctx.frame->yRow(py) + px, ctx.frame->strideY, block);
-        mb.nnz[blk] = 0;
+        addDcResidual4x4(ctx.frame->yRow(py) + px, ctx.frame->strideY, dc);
       }
     }
   } else {
@@ -398,63 +465,19 @@ inline bool decodeMacroblockIntraWithType(BitReader& br, MbDecodeContext& ctx,
       int quadrant = blk / 4;
       if (mb.cbpLuma & (1 << quadrant)) {
         if (!decodeLumaBlockFull(br, ctx, blk, qp)) return false;
-      } else {
-        mb.nnz[blk] = 0;
       }
     }
   }
 
   // --- Chroma ------------------------------------------------------------
-  int cQp = chromaQp(qp, ctx.pps->chromaQpIndexOffset);
-  int32_t cbDc[4] = {0, 0, 0, 0};
-  int32_t crDc[4] = {0, 0, 0, 0};
-  if (mb.cbpChroma >= 1) {
-    for (int plane = 0; plane < 2; plane++) {
-      int32_t coeff[4];
-      uint32_t totalCoeff = 0;
-      if (!residualBlockCavlc(br, -1, 4, coeff, &totalCoeff)) {
-        H264LOG.error("decodeMacroblockIntraWithType: CAVLC chroma DC decode failed at mb(%d,%d) plane=%d",
-                       ctx.mbX, ctx.mbY, plane);
-        return false;
-      }
-      int32_t* dst = plane == 0 ? cbDc : crDc;
-      dst[0] = coeff[0];
-      dst[1] = coeff[1];
-      dst[2] = coeff[2];
-      dst[3] = coeff[3];
-      hadamard2x2(dst);
-      dequantChromaDC2x2(dst, cQp);
-    }
-  }
-
-  predictIntraChromaPlane(ctx.frame->u(), ctx.frame->strideC, ctx.mbX * 8,
-                           ctx.mbY * 8, mb.chromaPredMode, leftAvail,
+  predictIntraChromaPlane(ctx.frame->uRow(ctx.mbY * 8) + ctx.mbX * 8,
+                           ctx.frame->strideC, 0, 0, mb.chromaPredMode, leftAvail,
                            topAvail, topLeftAvail);
-  predictIntraChromaPlane(ctx.frame->v(), ctx.frame->strideC, ctx.mbX * 8,
-                           ctx.mbY * 8, mb.chromaPredMode, leftAvail,
+  predictIntraChromaPlane(ctx.frame->vRow(ctx.mbY * 8) + ctx.mbX * 8,
+                           ctx.frame->strideC, 0, 0, mb.chromaPredMode, leftAvail,
                            topAvail, topLeftAvail);
 
-  for (int plane = 0; plane < 2; plane++) {
-    const int32_t* dc = plane == 0 ? cbDc : crDc;
-    for (int cy = 0; cy < 2; cy++) {
-      for (int cx = 0; cx < 2; cx++) {
-        int32_t dcVal = dc[cy * 2 + cx];
-        if (mb.cbpChroma >= 2) {
-          if (!decodeChromaBlockAc(br, ctx, plane, cx, cy, cQp, dcVal))
-            return false;
-        } else {
-          int32_t block[16] = {0};
-          block[0] = dcVal;
-          idct4x4(block);
-          int px = ctx.mbX * 8 + cx * 4, py = ctx.mbY * 8 + cy * 4;
-          uint8_t* planeBuf = plane == 0 ? ctx.frame->u() : ctx.frame->v();
-          addResidual4x4(planeBuf + (size_t)py * ctx.frame->strideC + px,
-                          ctx.frame->strideC, block);
-          mb.nnz[16 + plane * 4 + cy * 2 + cx] = 0;
-        }
-      }
-    }
-  }
+  if (!decodeChromaResidual(br, ctx, mb, qp)) return false;
 
   if (br.error()) {
     H264LOG.error("decodeMacroblockIntraWithType: bitstream error at end of macroblock at mb(%d,%d)",

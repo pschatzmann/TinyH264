@@ -1,7 +1,8 @@
 #pragma once
+#include "common/h264_mb_info.h"
+#include "common/h264_motion.h"
+
 #include <stdint.h>
-#include "h264_mb_info.h"
-#include "h264_motion.h"
 
 /*
  * Header-only. Motion vector *prediction* (clause 8.4.1.3: the neighbor
@@ -110,8 +111,20 @@ inline MvNeighbor mvNeighborAt(const CtxT& ctx, int bx, int by) {
 template <typename CtxT>
 inline MvNeighbor mvNeighborC(const CtxT& ctx, int bx, int by, int pw,
                                int ph) {
-  MvNeighbor c = mvNeighborAt(ctx, bx + pw, by - 1);
-  if (c.available) return c;
+  /*
+   * Inside the current macroblock, C can also lie in a partition that comes
+   * *later* in decoding order (e.g. sub-partition (1,1) of the first 8x8
+   * quadrant looks at (2,0), which belongs to the second quadrant). Such a
+   * neighbor is marked as not available (clause 6.4.11.7), even though
+   * mvNeighborAt() can't tell: it has no notion of the current partition.
+   */
+  int cx = bx + pw, cy = by - 1;
+  bool notYetDecoded = cx < 4 && cy >= 0 &&
+                       kInvBlk4x4[cy][cx] > kInvBlk4x4[by][bx];
+  if (!notYetDecoded) {
+    MvNeighbor c = mvNeighborAt(ctx, cx, cy);
+    if (c.available) return c;
+  }
   return mvNeighborAt(ctx, bx - 1, by - 1);  // D fallback (top-left)
 }
 
@@ -221,6 +234,15 @@ inline void predictMvGeneral(const CtxT& ctx, int bx, int by, int pw, int ph,
 inline void fillPartitionMv(MacroblockInfo& mb, int bx, int by, int pw,
                              int ph, int16_t mvX, int16_t mvY,
                              int8_t refIdx) {
+  mb.uniformMotion = pw == 4 && ph == 4;
+  if (mb.uniformMotion) {
+    for (int i = 0; i < 16; i++) {
+      mb.mv[i][0] = mvX;
+      mb.mv[i][1] = mvY;
+    }
+    for (int i = 0; i < 16; i++) mb.refIdx[i] = refIdx;
+    return;
+  }
   for (int y = by; y < by + ph; y++) {
     for (int x = bx; x < bx + pw; x++) {
       int idx = kInvBlk4x4[y][x];

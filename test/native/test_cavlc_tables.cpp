@@ -11,6 +11,7 @@
 #include <cassert>
 #include <cstdio>
 #include "../../src/common/h264_cavlc_tables.h"
+#include "../../src/decoder/h264_cavlc.h"
 
 using namespace tinyh264;
 
@@ -58,6 +59,39 @@ static bool checkTable(const char* name, const uint8_t* lens,
   return ok;
 }
 
+/**
+ * Decodes every code word of a table through its compile-time generated
+ * VlcTable, followed by both all-0 and all-1 bits, and compares index and
+ * length; then checks that code words cut off by the end of the data and
+ * (where they exist) invalid patterns are rejected.
+ */
+template <typename Vlc>
+static bool checkVlc(const char* name, const Vlc& vlc, const uint8_t* lens,
+                     const uint8_t* bits, int count) {
+  for (uint32_t pattern = 0; pattern < 0x10000u; pattern++) {
+    int want = -1;
+    for (int i = 0; i < count; i++) {
+      if (lens[i] && (pattern >> (16 - lens[i])) == bits[i]) want = i;
+    }
+    uint8_t data[8] = {(uint8_t)(pattern >> 8), (uint8_t)pattern};
+    BitReader br(data, sizeof(data));
+    int got = -1;
+    bool ok = vlc.decode(br, &got);
+    if (ok != (want >= 0) || got != want ||
+        (ok && br.bitsConsumed() != lens[want])) {
+      printf("FAIL %s: pattern %04x -> %d, expected %d\n", name, pattern, got,
+             want);
+      return false;
+    }
+    BitReader cut(data, 1);
+    if (ok && lens[want] > 8 && vlc.decode(cut, &got)) {
+      printf("FAIL %s: truncated code word accepted\n", name);
+      return false;
+    }
+  }
+  return true;
+}
+
 int main() {
   setbuf(stdout, nullptr);
   bool ok = true;
@@ -93,6 +127,22 @@ int main() {
     snprintf(name, sizeof(name), "run_before[row %d]", t);
     ok &= checkTable(name, kRunBeforeLen[t], kRunBeforeBits[t], 16, true);
   }
+
+  for (int t = 0; t < 3; t++)
+    ok &= checkVlc("coeff_token", kCoeffTokenVlc[t], kCoeffTokenLen[t],
+                   kCoeffTokenBits[t], 4 * 17);
+  ok &= checkVlc("chroma_dc_coeff_token", kChromaDcCoeffTokenVlc,
+                 kChromaDcCoeffTokenLen, kChromaDcCoeffTokenBits, 4 * 5);
+  for (int t = 0; t < 15; t++)
+    ok &= checkVlc("total_zeros", kTotalZerosVlc[t], kTotalZerosLen[t],
+                   kTotalZerosBits[t], 16);
+  for (int t = 0; t < 3; t++)
+    ok &= checkVlc("chroma_dc_total_zeros", kChromaDcTotalZerosVlc[t],
+                   kChromaDcTotalZerosLen[t], kChromaDcTotalZerosBits[t], 4);
+  for (int t = 0; t < 7; t++)
+    ok &= checkVlc("run_before", kRunBeforeVlc[t], kRunBeforeLen[t],
+                   kRunBeforeBits[t], 16);
+  if (!ok) return 1;
 
   assert(ok);
   printf("test_cavlc_tables: all tables are valid prefix codes\n");

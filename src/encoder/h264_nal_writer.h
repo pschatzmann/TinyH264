@@ -1,6 +1,6 @@
 #pragma once
-#include <stdint.h>
 #include <stddef.h>
+#include <stdint.h>
 
 /*
  * Header-only. Annex-B NAL unit emission - the encoder-side counterpart to

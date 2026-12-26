@@ -1,4 +1,4 @@
-# Logging
+# Logging and troubleshooting
 
 Every failure path across `TinyH264Encoder`/`TinyH264Decoder` and their
 internals - allocation failures, a corrupt/truncated bitstream, an
@@ -25,6 +25,16 @@ class picks the right one, so the same `H264LOG.error(...)`/`.warn(...)`
 call sites work unmodified either way. `begin()`'s own signature differs
 slightly between the two: `begin(LogLevel, Print& = Serial)` on Arduino,
 `begin(LogLevel)` off it (there's no `Print` concept there to pass in).
+
+## Troubleshooting
+
+| Problem | Likely cause |
+|---|---|
+| `kAllocationError`, or `encodeFrame()` returns 0 | not enough RAM, see [Memory budget](memory-budget.md). The encoder also returns 0 if the output buffer is too small or the size isn't a multiple of 16 |
+| `kUnsupported` | the stream isn't Baseline Profile, is larger than `setMaxDimension()`, or needs more reference pictures than `setMaxRefFrames()` allows. See [Preparing input with ffmpeg](preparing-input-with-ffmpeg.md) |
+| `kError` with large pictures | a NAL unit is larger than `H264_MAX_NAL_SIZE` (32 KB). `#define` a larger value before the `#include` |
+| wrong colors on a display | swapped bytes, see [RGB565](decoding.md#rgb565) |
+| the linker reports that `iram0_0_seg` overflowed (ESP32) | `#define TINYH264_NO_IRAM` before the `#include`, see [Memory budget](memory-budget.md#code-in-ram) |
 
 ## Why a single shared instance, not a per-object logger
 
@@ -95,13 +105,12 @@ logging there would either fire on essentially every byte of a
 truncated stream (spam, not diagnosis) or cost real per-call overhead
 in code that runs thousands of times per frame:
 
-- `BitReader::readBit()`/`ue()` (`src/decoder/h264_bitreader.h`) - the
-  single hottest point in the whole decoder (called for every bit of
-  every syntax element). Every caller already checks `br.error()` once
+- `BitReader`'s `u()`/`ue()` (`src/decoder/h264_bitreader.h`) - called for
+  every syntax element. Every caller already checks `br.error()` once
   per syntax element/group instead, which is where the corresponding
   `H264LOG.error()` call actually lives.
 - `src/decoder/h264_cavlc.h`'s internals
-  (`decodeVlc()`/`decodeCoeffToken()`/`decodeLevels()`/
+  (`decodeCoeffToken()`/`decodeLevels()`/
   `decodeTotalZeros()`/`decodeRunBefore()`) and
   `src/decoder/h264_macroblock_inter.h`'s `decodeMvd()`/`decodeRefIdx()`
   - called per-coefficient/per-partition, with no macroblock-address

@@ -9,7 +9,10 @@
 # system is being used. Tests such as if (ESP_PLATFORM) can be used in
 # generic CMake code if special IDF-specific logic is required."
 if(ESP_PLATFORM)
+    # The only non-header files: ESP32-S3 and ESP32-P4 SIMD kernels (each is
+    # empty on other chips)
     idf_component_register(
+        SRCS "src/common/h264_pie.S" "src/common/h264_pie_p4.S"
         INCLUDE_DIRS "src" "src/common" "src/decoder" "src/encoder"
     )
     return()
@@ -25,7 +28,7 @@ project(TinyH264 CXX)
 # add_subdirectory() + target_link_libraries(), (2) building/running the
 # desktop native test suite (test/native/) - this project's correctness
 # oracle, previously only runnable via manual g++ invocations (see
-# README's "Testing" section), and (3) - handled by the ESP_PLATFORM
+# docs/testing.md), and (3) - handled by the ESP_PLATFORM
 # branch above - being consumed as an ESP-IDF component. None of this is
 # needed for, or affects, the Arduino/arduino-cli workflow.
 

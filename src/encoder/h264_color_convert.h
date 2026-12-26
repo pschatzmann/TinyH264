@@ -1,7 +1,8 @@
 #pragma once
-#include <stdint.h>
+#include "common/h264_transform.h"  // clip255()
+
 #include <stddef.h>
-#include "../common/h264_transform.h"  // clip255()
+#include <stdint.h>
 
 /*
  * Header-only. Packed-pixel-format -> YUV 4:2:0 planar conversion, for

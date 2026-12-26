@@ -1,10 +1,12 @@
 #pragma once
 #include "common/MemoryResource.h"
-#include "StdAllocator.h"
 #include "decoder/h264_decoder.h"
 #include "decoder/h264_rgb.h"
+#include "StdAllocator.h"
 #ifdef ESP32
 #include "PSRAMAllocatorESP32.h"
+#elif defined(RP2350_PSRAM_CS)
+#include "PSRAMAllocatorRP2350.h"
 #endif
 
 /*
@@ -42,8 +44,24 @@
  * StdAllocator.h's file comment for why) so an out-of-memory condition
  * surfaces as Status::kAllocationError instead of crashing.
  *
+ * The MotionCompensation template parameter selects the implementation of the
+ * motion compensation (common/h264_motion.h). The default is the fastest one
+ * for the chip: MotionCompensationS3/-P4 (SIMD) on an ESP32-S3/-P4,
+ * MotionCompensationWord (4 pixels at a time in 32-bit registers) on the
+ * others. The decoded pictures are the same.
+ * To use the portable one on these as well:
+ *   TinyH264Decoder<StdAllocator<uint8_t>, MotionCompensationCpp> decoder;
+ *
+ * The WorkMem template parameter (common/h264_work_memory.h) selects where the
+ * macroblock rows being decoded are kept if the pictures are in slow external
+ * RAM. The default on ESP32 chips and the RP2350 is internal RAM, if the pictures are in
+ * PSRAM; this makes decoding considerably faster. WorkMemoryNone turns it off
+ * to save that RAM:
+ *   TinyH264Decoder<PSRAMAllocatorESP32<uint8_t>, DefaultMotionCompensation,
+ *                   WorkMemoryNone> decoder;
+ *
  * See h264_config.h for the resolution/memory budget (H264_MAX_WIDTH/
- * H264_MAX_HEIGHT default to QCIF, sized for a plain ESP32 without PSRAM).
+ * H264_MAX_HEIGHT default to 320x240) and docs/memory-budget.md.
  */
 
 namespace tinyh264 {
@@ -57,12 +75,14 @@ namespace tinyh264 {
  * picture buffers (Frame::y/u/v) are allocated - see the file comment
  * above for the PSRAM usage example.
  */
-template <typename Allocator = StdAllocator<uint8_t>>
+template <typename Allocator = StdAllocator<uint8_t>,
+          typename MotionComp = DefaultMotionCompensation,
+          typename WorkMem = DefaultWorkMemory>
 class TinyH264Decoder {
  public:
   /// Builds this decoder's AllocatorMemoryResource<Allocator> and hands
   /// it to the SoftwareDecoder it wraps - see the file comment above.
-  TinyH264Decoder() : decoder_(memRes_) {}
+  TinyH264Decoder() : decoder_(memRes_, motionComp_, workMemory_) {}
 
   /// Outcome of the most recent write()/decodeNext() call.
   enum class Status {
@@ -625,6 +645,8 @@ class TinyH264Decoder {
   // Declared before decoder_: members initialize in declaration order,
   // and decoder_ needs memRes_ already constructed to build from.
   AllocatorMemoryResource<Allocator> memRes_;
+  MotionComp motionComp_;
+  WorkMem workMemory_;
   SoftwareDecoder decoder_;
   FrameCallback callback_ = nullptr;
   void* userData_ = nullptr;

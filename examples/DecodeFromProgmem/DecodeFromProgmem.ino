@@ -5,16 +5,11 @@
  * unmodified as a smoke test that the library is working - the decoder
  * core is plain portable C++17 with no ESP32-specific dependencies, so
  * this example (default StdAllocator<uint8_t> - no PSRAM) builds for
- * any Arduino target with enough RAM for the picture buffers. Picture
- * buffers are sized to the compile-time H264_MAX_WIDTH x
- * H264_MAX_HEIGHT budget (see h264_config.h), not this clip's actual
- * QCIF resolution - at the project default (QVGA, 320x240) that's
- * ~115KB per resident frame, so setMaxRefFrames(1) below caps it to 2
- * resident frames (~230KB) instead of the compile-time default of 4
- * (~460KB), which a plain ESP32's heap - often fragmented well below
- * its nominal free-heap total by WiFi/BT - may not have room for even
- * though the total looks large enough on paper. Validated via
- * arduino-cli against both esp32:esp32:esp32 and rp2040:rp2040:rpipico.
+ * any Arduino target with enough RAM for the picture buffers. By default
+ * these are sized for H264_MAX_WIDTH x H264_MAX_HEIGHT (320x240, ~115KB
+ * each, see h264_config.h). setMaxDimension() below reduces that to the
+ * clip's resolution (~38KB each) and setMaxRefFrames(1) limits it to 2
+ * pictures, so that it fits a Raspberry Pi Pico or a plain ESP32.
  *
  * Also benchmarks decode speed: the short clip is decoded repeatedly
  * (kBenchmarkReps times) and per-frame wall-clock decode time is measured
@@ -135,15 +130,12 @@ void setup() {
   decoder.setCallback(onFrame);
 
   /*
-   * See the file header comment: caps resident reference pictures to 1
-   * (2 resident frames total with curFrame_) so this example stays within
-   * a plain ESP32's heap at the project's default QVGA compile-time
-   * buffer size, even though this particular clip only needs 1 to decode
-   * correctly (it has no long-term reference dependencies beyond the
-   * previous picture). Raise this (up to the H264_MAX_REF_FRAMES compile-
-   * time cap) if your board has more free heap or you use the PSRAM
-   * allocator - see DecodeFromProgmemPSRAM.
+   * This clip is QCIF and only needs the previous picture as reference, so
+   * don't reserve more memory than that. For other content raise both (the
+   * references up to H264_MAX_REF_FRAMES) if your board has enough heap, or
+   * use the PSRAM allocator - see DecodeFromProgmemPSRAM.
    */
+  decoder.setMaxDimension(176, 144);
   decoder.setMaxRefFrames(1);
 
   /*

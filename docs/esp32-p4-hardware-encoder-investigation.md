@@ -1,9 +1,10 @@
-# ESP32-P4 Hardware Encoder: Investigation History
+# ESP32-P4 hardware encoder: investigation
 
-See the main [README](../README.md#performance)'s "ESP32-P4 hardware
-encoder" section for current status and measured performance - this
-document is the detailed root-cause writeup and investigation history
-behind it, kept separately since the README itself was getting long.
+How the bug was found that kept the driver of the ESP32-P4's H.264 encoder from
+working. You don't need this to use the encoder, see
+[Hardware encoder](encoding.md#hardware-encoder-esp32-p4) for that. It may help
+if you work on `src/encoder/h264_hw_encoder_p4.h` or see a similar problem with
+this hardware.
 
 ## Root cause
 
@@ -64,7 +65,7 @@ a fixed fake QP with no rate-control interaction - and, unrelated to the
 real cause, `TinyH264Encoder::useHardware_` had at one point regressed
 to defaulting `false` (a real, independent bug in itself, since the
 intent has always been "on automatically when hardware exists" - fixed
-alongside the fail-open fallback described in the README). Once
+alongside the fallback to the software encoder). Once
 genuinely fixed QP was driven through the full `TinyH264Encoder` ->
 `HwEncoderP4` pipeline (`examples/EncodeDecodeRoundTrip`, `setQp()`, no
 rate control), I-frames decoded correctly on the very first real run -

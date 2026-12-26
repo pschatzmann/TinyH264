@@ -121,11 +121,9 @@ static void makeTestPattern(int shiftX) {
  * since rate control's adaptive QP lives inside the software Encoder,
  * not synced back up to TinyH264Encoder's own qp_) - so rate control
  * mode never attempts hardware at all, cheaply, every call. Fixed QP
- * mode does attempt it: on this project's current hardware driver (see
- * README's "ESP32-P4 hardware encoder" section) that attempt itself
- * still fails, but only the *first* frame pays hw_.encode()'s up-to-
- * 1-second timeout cost - encoder.h's hwEncodeFailed_ latch then skips
- * straight to the software encoder for every frame after that. Either
+ * mode uses it (see docs/encoding.md's "Hardware encoder" section). If
+ * the hardware ever fails, only that frame pays the up-to-1-second
+ * timeout; the software encoder is used from then on. Either
  * way, every frame here should encode successfully - watch the log line
  * this prints right before the loop for whether hardware was actually
  * opened (see TinyH264Encoder::ensureHardwareReady()'s own log lines).

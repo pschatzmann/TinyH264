@@ -1,18 +1,19 @@
 #pragma once
-#include <stdint.h>
-#include <stdlib.h>  // abs()
-#include "h264_bitwriter.h"
-#include "h264_cavlc_encode.h"
-#include "h264_forward_transform.h"
-#include "h264_macroblock_encode.h"  // MbEncodeContext, quantizeChromaIntra-style
+#include "common/h264_frame.h"
+#include "common/h264_mv_predict.h"
+#include "common/h264_tables.h"
+#include "common/h264_transform.h"
+#include "encoder/h264_bitwriter.h"
+#include "encoder/h264_cavlc_encode.h"
+#include "encoder/h264_forward_transform.h"
+#include "encoder/h264_macroblock_encode.h"  // MbEncodeContext, quantizeChromaIntra-style
                                       /*
                                        * helpers, writeChromaResidual() (mode-
                                        * independent, reused as-is)
                                        */
-#include "../common/h264_frame.h"
-#include "../common/h264_mv_predict.h"
-#include "../common/h264_tables.h"
-#include "../common/h264_transform.h"
+
+#include <stdint.h>
+#include <stdlib.h>  // abs()
 
 /*
  * Header-only. P-slice (Inter) macroblock encoding - the encoder-side
@@ -263,8 +264,8 @@ inline bool shouldUseIntraInPSlice(int intraSad, int interSad) {
  * encoder-side counterpart of decoder/h264_macroblock_inter.h's
  * motionCompensatePartition(), specialized to a single whole-MB
  * partition (this milestone's only shape) and a fixed refIdx of 0
- * (single-reference-frame scope). Reuses h264_motion.h's
- * motionCompLuma()/motionCompChroma() directly - the same interpolation
+ * (single-reference-frame scope). Goes through the same
+ * MotionCompensation classes (h264_motion.h) - the same interpolation
  * code the decoder uses, so a chosen integer-pel MV (fracX=fracY=0 at
  * the luma level; chroma can still land on a sub-pel position for an
  * odd integer luma MV, per clause 8.4.1.4's unit conversion, so the
@@ -275,13 +276,13 @@ inline void motionCompensate16x16(MbEncodeContext& ctx,
                                    const Frame& ref, int16_t mvX,
                                    int16_t mvY) {
   int px = ctx.mbX * 16, py = ctx.mbY * 16;
-  motionCompLuma(ctx.frame->yRow(py) + px, ctx.frame->strideY, ref, px, py,
+  ctx.motionComp->luma(ctx.frame->yRow(py) + px, ctx.frame->strideY, ref, px, py,
                  16, 16, mvX, mvY);
   int cpx = ctx.mbX * 8, cpy = ctx.mbY * 8;
-  motionCompChroma(ctx.frame->uRow(cpy) + cpx, ctx.frame->strideC, ref.u(),
+  ctx.motionComp->chroma(ctx.frame->uRow(cpy) + cpx, ctx.frame->strideC, ref.u(),
                     ref.strideC, ref.width / 2, ref.height / 2, cpx, cpy, 8,
                     8, mvX, mvY);
-  motionCompChroma(ctx.frame->vRow(cpy) + cpx, ctx.frame->strideC, ref.v(),
+  ctx.motionComp->chroma(ctx.frame->vRow(cpy) + cpx, ctx.frame->strideC, ref.v(),
                     ref.strideC, ref.width / 2, ref.height / 2, cpx, cpy, 8,
                     8, mvX, mvY);
 }

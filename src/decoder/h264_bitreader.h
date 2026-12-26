@@ -1,18 +1,8 @@
 #pragma once
-#include <stdint.h>
 #include <stddef.h>
+#include <stdint.h>
 
 namespace tinyh264 {
-
-/*
- * MSB-first bit reader over an RBSP buffer (i.e. NAL payload with emulation
- * prevention bytes already stripped - see NalUnit in h264_nal.h).
- *
- * Header-only / all-inline: this sits on the hottest path of the decoder
- * (every syntax element in every macroblock goes through here), so we let
- * the compiler inline everything rather than paying call overhead on a
- * single-core MCU.
- */
 
 /**
  * MSB-first bitstream reader over a single NAL unit's RBSP (Raw Byte
@@ -37,12 +27,60 @@ class BitReader {
    * u(n): reads the next n bits (0 <= n <= 32) as an unsigned integer,
    * MSB first, per clause 7.2's bit string parsing.
    */
-  uint32_t u(int n) {
-    uint32_t val = 0;
-    while (n-- > 0) {
-      val = (val << 1) | readBit();
-    }
+  __attribute__((always_inline)) uint32_t u(int n) {
+    if (n <= 0) return 0;
+    uint32_t val = peek32() >> (32 - n);
+    skip(n);
     return val;
+  }
+
+  /**
+   * The next 32 bits, MSB first, without consuming them. Bits past the end
+   * of the buffer read as 0.
+   */
+  __attribute__((always_inline)) uint32_t peek32() const {
+    size_t pos = bitPos_ >> 3;
+    int shift = (int)(bitPos_ & 7);
+    if (pos + 5 <= size_) {
+      const uint8_t* p = data_ + pos;
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+      // This CPU can load unaligned words, but GCC doesn't make use of it.
+      typedef uint32_t __attribute__((may_alias)) Word;
+      uint32_t w = __builtin_bswap32(*reinterpret_cast<const Word*>(p));
+#else
+      uint32_t w = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                   ((uint32_t)p[2] << 8) | p[3];
+#endif
+      return shift ? (w << shift) | (p[4] >> (8 - shift)) : w;
+    }
+    uint64_t w = 0;
+    for (size_t i = 0; i < 5; i++) {
+      w = (w << 8) | (pos + i < size_ ? data_[pos + i] : 0);
+    }
+    return (uint32_t)(w >> (8 - shift));
+  }
+
+  /// Consumes n bits; sets error() if that runs past the end of the buffer.
+  __attribute__((always_inline)) void skip(int n) {
+    bitPos_ += (size_t)n;
+    if (bitPos_ > size_ * 8) {
+      bitPos_ = size_ * 8;
+      error_ = true;
+    }
+  }
+
+  /// Number of leading zero bits of v (32 for 0).
+  static int leadingZeros(uint32_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+    return v ? __builtin_clz(v) : 32;
+#else
+    int n = 0;
+    while (n < 32 && !(v & 0x80000000u)) {
+      v <<= 1;
+      n++;
+    }
+    return n;
+#endif
   }
 
   /**
@@ -58,18 +96,19 @@ class BitReader {
    * se() for signed residuals).
    */
   uint32_t ue() {
-    int zeros = 0;
-    while (zeros < 32) {
-      if (readBit() != 0) break;
-      zeros++;
-      if (error_) break;
+    uint32_t bits = peek32();
+    int zeros = leadingZeros(bits);
+    if (zeros < 16) {  // the whole code word is in `bits`
+      skip(2 * zeros + 1);
+      return error_ ? 0 : (bits >> (31 - 2 * zeros)) - 1;
     }
+    skip(zeros + 1);
     if (zeros >= 32 || error_) {
       error_ = true;
       return 0;
     }
-    uint32_t info = zeros > 0 ? u(zeros) : 0;
-    return ((1u << zeros) - 1) + info;
+    uint32_t info = u(zeros);
+    return error_ ? 0 : ((1u << zeros) - 1) + info;
   }
 
   /**
@@ -87,7 +126,7 @@ class BitReader {
    * True if the read position is currently on a byte boundary (bit 0 of
    * the current byte).
    */
-  bool byteAligned() const { return bitPos_ == 0; }
+  bool byteAligned() const { return (bitPos_ & 7) == 0; }
 
   /**
    * Advances the read position to the start of the next byte if not
@@ -95,10 +134,7 @@ class BitReader {
    * data (clause 7.3.5, `while( !byte_aligned() )`).
    */
   void byteAlign() {
-    if (bitPos_ != 0) {
-      bitPos_ = 0;
-      bytePos_++;
-    }
+    bitPos_ = (bitPos_ + 7) & ~(size_t)7;
   }
 
   /*
@@ -110,7 +146,7 @@ class BitReader {
    * the trailing stop bit itself is never misparsed as data.
    */
   bool moreRbspData() {
-    size_t curBit = bytePos_ * 8 + (size_t)bitPos_;
+    size_t curBit = bitPos_;
     if (curBit >= size_ * 8) return false;
     if (stopBitIndex_ < 0) stopBitIndex_ = (long)findStopBitIndex();
     if (stopBitIndex_ < 0) return false;
@@ -118,9 +154,9 @@ class BitReader {
   }
 
   /// Total number of bits consumed so far from the start of the buffer.
-  size_t bitsConsumed() const { return bytePos_ * 8 + (size_t)bitPos_; }
+  size_t bitsConsumed() const { return bitPos_; }
   /// Index of the byte the next bit will be read from (0-based).
-  size_t bytePos() const { return bytePos_; }
+  size_t bytePos() const { return bitPos_ >> 3; }
   /// The underlying RBSP buffer pointer (not owned).
   const uint8_t* data() const { return data_; }
   /// Size in bytes of the underlying RBSP buffer.
@@ -134,23 +170,6 @@ class BitReader {
   bool error() const { return error_; }
 
  private:
-  /**
-   * Reads and consumes a single bit; sets error_ and returns 0 past
-   * end-of-buffer rather than reading out of bounds.
-   */
-  uint32_t readBit() {
-    if (bytePos_ >= size_) {
-      error_ = true;
-      return 0;
-    }
-    uint32_t bit = (data_[bytePos_] >> (7 - bitPos_)) & 1u;
-    if (++bitPos_ == 8) {
-      bitPos_ = 0;
-      bytePos_++;
-    }
-    return bit;
-  }
-
   /**
    * Index (bit offset from start, MSB-first numbering) of the
    * rbsp_stop_one_bit: the last '1' bit in the buffer. Returns -1 if the
@@ -175,8 +194,7 @@ class BitReader {
 
   const uint8_t* data_;
   size_t size_;
-  size_t bytePos_ = 0;
-  int bitPos_ = 0;  // next bit to read within data_[bytePos_], 0 = MSB
+  size_t bitPos_ = 0;  // next bit to read, from the start of the buffer
   bool error_ = false;
   long stopBitIndex_ = -1;  // cached, computed on first moreRbspData() call
 };

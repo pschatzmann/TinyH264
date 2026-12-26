@@ -1,20 +1,21 @@
 #pragma once
-#include <stdint.h>
-#include <stddef.h>
-#include "../common/Logger.h"
-#include "../common/MemoryResource.h"
-#include "h264_bitwriter.h"
-#include "h264_color_convert.h"
-#include "h264_macroblock_encode.h"
-#include "h264_macroblock_encode_inter.h"
-#include "h264_nal_writer.h"
-#include "h264_sps_pps_writer.h"
-#include "../common/h264_frame.h"
-#include "../common/h264_mb_info.h"
-#include "../common/h264_nal_types.h"
+#include "common/h264_frame.h"
+#include "common/h264_mb_info.h"
+#include "common/h264_nal_types.h"
+#include "common/Logger.h"
+#include "common/MemoryResource.h"
+#include "decoder/h264_deblock.h"
+#include "decoder/h264_sps_pps.h"
+#include "encoder/h264_bitwriter.h"
+#include "encoder/h264_color_convert.h"
+#include "encoder/h264_macroblock_encode.h"
+#include "encoder/h264_macroblock_encode_inter.h"
+#include "encoder/h264_nal_writer.h"
+#include "encoder/h264_sps_pps_writer.h"
 #include "h264_config.h"
-#include "../decoder/h264_deblock.h"
-#include "../decoder/h264_sps_pps.h"
+
+#include <stddef.h>
+#include <stdint.h>
 
 /*
  * Header-only. Top-level encoder driving loop - the encoder-side
@@ -84,11 +85,14 @@ class SoftwareEncoder {
    * time (e.g. a fixed-resolution camera feed). `width`/`height` default
    * to 0 (unconfigured); setSize() (or this constructor's `width`/
    * `height`) must establish a real size before the first encodeFrame()
-   * call, or it returns 0.
+   * call, or it returns 0. `motionComp` selects the motion compensation
+   * implementation (see common/h264_motion.h); like `memRes` it has to
+   * outlive this object.
    */
   SoftwareEncoder(MemoryResource& memRes, int width = 0, int height = 0,
-                   int keyframeInterval = 0)
-      : frame_(memRes), mbInfo_(memRes), yuvY_(memRes), yuvU_(memRes),
+                   int keyframeInterval = 0,
+                   MotionCompensation& motionComp = defaultMotionCompensation())
+      : motionComp_(&motionComp), frame_(memRes), mbInfo_(memRes), yuvY_(memRes), yuvU_(memRes),
         yuvV_(memRes), refFrame_(memRes) {
     setSize(width, height);
     setKeyframeInterval(keyframeInterval);
@@ -619,6 +623,7 @@ class SoftwareEncoder {
 
     MbEncodeContext ctx;
     ctx.frame = &frame_;
+    ctx.motionComp = motionComp_;
     ctx.mbInfo = &mbInfo_;
     ctx.chromaQpIndexOffset = 0;  // matches writePpsRbsp()'s fixed choice
     ctx.sliceId = 0;
@@ -757,6 +762,7 @@ class SoftwareEncoder {
 
     MbEncodeContext ctx;
     ctx.frame = &frame_;
+    ctx.motionComp = motionComp_;
     ctx.mbInfo = &mbInfo_;
     ctx.chromaQpIndexOffset = 0;
     ctx.sliceId = 0;
@@ -871,7 +877,7 @@ class SoftwareEncoder {
          * reconstruction step runs against it.
          */
         int px = ctx.mbX * 16, py = ctx.mbY * 16;
-        motionCompLuma(ctx.frame->yRow(py) + px, ctx.frame->strideY,
+        ctx.motionComp->luma(ctx.frame->yRow(py) + px, ctx.frame->strideY,
                         refFrame_, px, py, 16, 16, bestMv[0], bestMv[1]);
         qpRunning = finishInterMacroblock(
             sliceW, ctx, trialMb, trialLumaBlocks, trialChromaBlocks,
@@ -1270,6 +1276,7 @@ class SoftwareEncoder {
     if (adaptiveQp_ > 51) adaptiveQp_ = 51;
   }
 
+  MotionCompensation* motionComp_;  ///< implementation in use, not owned
   Frame frame_;
   MbInfoTable mbInfo_;
   uint8_t sliceScratch_[H264_MAX_NAL_SIZE];

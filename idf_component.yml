@@ -1,5 +1,5 @@
-version: "0.1.0"
-description: A minimal H.264 (Baseline Profile, CAVLC) video decoder for microcontrollers.
+version: "0.2.0"
+description: An H.264 (Baseline Profile, CAVLC) video decoder and encoder for microcontrollers.
 url: https://github.com/pschatzmann/TinyH264
 repository: https://github.com/pschatzmann/TinyH264.git
 issues: https://github.com/pschatzmann/TinyH264/issues
@@ -8,4 +8,5 @@ tags:
   - video
   - h264
   - decoder
+  - encoder
   - codec

@@ -78,7 +78,7 @@
 /*
  * Maximum size of a single NAL unit's RBSP payload we will buffer at once
  * (after emulation-prevention removal). Slice data for QCIF frames is well
- * under this even at low QP; raise if you see H264_ERR_NAL_TOO_LARGE.
+ * under this even at low QP; raise it if larger pictures fail with kError.
  */
 #ifndef H264_MAX_NAL_SIZE
 #define H264_MAX_NAL_SIZE 32768
@@ -92,6 +92,43 @@
 #define H264_MAX_PPS 4
 
 /*
- * Activate optimizations
+ * TINYH264_HOT replaces "inline" for the decoder's innermost loops,
+ * TINYH264_WARM for the functions that run once per macroblock or block. On
+ * the ESP32-S3 both are placed in internal RAM ("static" because GCC can't
+ * combine inline functions with a section attribute): with the frame buffers
+ * going through the same external memory bus, instruction cache misses are
+ * expensive. On the ESP32 only the loops are: its instruction RAM is a
+ * separate one of 128KB, which Bluetooth and WiFi need most of. "noinline,
+ * noclone" keeps the compiler from storing several copies. The same applies to
+ * the RP2350 (both) and the RP2040 (only the loops, ~17KB: it has less RAM).
+ *
+ * Define TINYH264_NO_IRAM to keep the functions in flash; on the ESP32-S3 and
+ * RP2350 this gives ~47KB of internal RAM back. This can't be a class like the choice
+ * of the MotionCompensation (common/h264_motion.h): the section of a function
+ * is fixed when it is compiled.
  */
-#pragma GCC optimize("O3")
+#if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP32)
+#include "sdkconfig.h"
+#endif
+#if (defined(CONFIG_IDF_TARGET_ESP32) || defined(CONFIG_IDF_TARGET_ESP32S3)) && \
+    !defined(TINYH264_NO_IRAM)
+#include "esp_attr.h"
+#define TINYH264_HOT static IRAM_ATTR __attribute__((noinline, noclone, unused))
+#elif (defined(PICO_RP2040) || defined(PICO_RP2350)) && !defined(TINYH264_NO_IRAM)
+#define TINYH264_HOT \
+  static __attribute__((noinline, noclone, unused, section(".time_critical.tinyh264")))
+#else
+#define TINYH264_HOT inline
+#endif
+#if defined(CONFIG_IDF_TARGET_ESP32S3) || defined(PICO_RP2350)
+#define TINYH264_WARM TINYH264_HOT
+#else
+#define TINYH264_WARM inline
+#endif
+
+/*
+ * Activate optimizations. Loops are not to be turned into memcpy()/memset()
+ * calls: ours only cover a few bytes, and on the ESP32 these functions process
+ * single bytes.
+ */
+#pragma GCC optimize("O3", "no-tree-loop-distribute-patterns")

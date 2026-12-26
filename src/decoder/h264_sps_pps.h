@@ -1,8 +1,9 @@
 #pragma once
-#include <stdint.h>
-#include "../common/Logger.h"
-#include "h264_bitreader.h"
+#include "common/Logger.h"
+#include "decoder/h264_bitreader.h"
 #include "h264_config.h"
+
+#include <stdint.h>
 
 /*
  * Header-only: SPS/PPS structs plus parse functions, per ITU-T H.264

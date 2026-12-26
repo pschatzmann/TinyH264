@@ -1,7 +1,11 @@
 #pragma once
+#include "common/h264_cavlc_tables.h"
+#include "decoder/h264_bitreader.h"
+#include "h264_config.h"  // TINYH264_HOT
+
+#include <stddef.h>
 #include <stdint.h>
-#include "h264_bitreader.h"
-#include "../common/h264_cavlc_tables.h"
+#include <utility>
 
 /*
  * Header-only. CAVLC entropy decoding, ITU-T H.264 clause 9.2
@@ -11,35 +15,94 @@
 namespace tinyh264 {
 
 /**
- * Generic prefix-code matcher: reads one bit at a time and checks it
- * against every {length, bits} entry in the table, returning the entry
- * index on the first length-and-value match. This relies on the tables
- * being valid prefix codes (guaranteed by the spec) so the first match at
- * a given length is unambiguous. Unused table slots are marked with
- * length == 0 and are never matched (the scan starts at length 1). Backs
- * every VLC table lookup in this file (coeff_token, total_zeros,
- * run_before - see h264_cavlc_tables.h for the table data).
- *
- * Not the fastest possible approach (a real LUT-based bit-peek would be),
- * but at <=68 entries and <=16 bits it's a handful of microseconds even on
- * an MCU, and simplicity here is worth more than speed until profiling
- * says otherwise.
+ * Lookup table for one prefix code, built at compile time from the spec's
+ * {length, bits} arrays (h264_cavlc_tables.h). It is indexed by the number of
+ * leading zeros and the kSuffixBits bits that follow the first 1: H.264's
+ * codes are shaped such that this identifies the code word (at most 3 bits
+ * for coeff_token, 2 for the others; test_cavlc_tables.cpp verifies it), with
+ * a fraction of the size of a flat 2^maxLen table. Entries hold
+ * (index << kLenBits) | length, 0 marks an invalid code.
  */
-inline bool decodeVlc(BitReader& br, const uint8_t* lens, const uint8_t* bits,
-                       int count, int maxLen, int* outIndex) {
-  uint32_t code = 0;
-  for (int len = 1; len <= maxLen; len++) {
-    code = (code << 1) | br.u(1);
-    if (br.error()) return false;
-    for (int i = 0; i < count; i++) {
-      if (lens[i] == len && bits[i] == code) {
-        *outIndex = i;
-        return true;
+template <typename Entry, int kMaxLen, int kSuffixBits, int kLenBits>
+struct VlcTable {
+  Entry entry[(kMaxLen + 1) << kSuffixBits];
+
+  constexpr VlcTable(const uint8_t* lens, const uint8_t* bits, int count)
+      : entry{} {
+    for (int zeros = 0; zeros <= kMaxLen; zeros++) {
+      for (int suffix = 0; suffix < (1 << kSuffixBits); suffix++) {
+        // The bit pattern this slot stands for, left-aligned in 32 bits
+        uint32_t pattern =
+            zeros == kMaxLen
+                ? 0
+                : (0x80000000u >> zeros) |
+                      (((uint32_t)suffix << (31 - kSuffixBits)) >> zeros);
+        for (int i = 0; i < count; i++) {
+          if (lens[i] != 0 && (pattern >> (32 - lens[i])) == bits[i]) {
+            entry[(zeros << kSuffixBits) + suffix] =
+                (Entry)((i << kLenBits) | lens[i]);
+            break;
+          }
+        }
       }
     }
   }
-  return false;
-}
+
+  /// Decodes one code word; false if it is invalid or the data ends.
+  bool decode(BitReader& br, int* outIndex) const {
+    uint32_t bits = br.peek32();
+    int zeros = BitReader::leadingZeros(bits);
+    if (zeros > kMaxLen) zeros = kMaxLen;
+    uint32_t suffix =
+        (bits << zeros << 1) >> (32 - kSuffixBits);
+    uint32_t e = entry[((uint32_t)zeros << kSuffixBits) + suffix];
+    if (e == 0) return false;
+    br.skip((int)(e & ((1u << kLenBits) - 1)));
+    if (br.error()) return false;
+    *outIndex = (int)(e >> kLenBits);
+    return true;
+  }
+};
+
+typedef VlcTable<uint16_t, 16, 3, 5> CoeffTokenVlc;
+typedef VlcTable<uint16_t, 8, 2, 5> ChromaDcCoeffTokenVlc;
+typedef VlcTable<uint8_t, 9, 2, 4> TotalZerosVlc;
+typedef VlcTable<uint8_t, 3, 2, 4> ChromaDcTotalZerosVlc;
+typedef VlcTable<uint8_t, 11, 2, 4> RunBeforeVlc;
+
+/**
+ * kRows lookup tables of the same type, built from the first kRows rows of
+ * the spec's 2D arrays.
+ */
+template <typename Vlc, int kRows>
+struct VlcTables {
+  Vlc table[kRows];
+
+  template <size_t kSpecRows, size_t kCount>
+  constexpr VlcTables(const uint8_t (&lens)[kSpecRows][kCount],
+                      const uint8_t (&bits)[kSpecRows][kCount])
+      : VlcTables(lens, bits, std::make_index_sequence<kRows>{}) {}
+
+  constexpr const Vlc& operator[](int row) const { return table[row]; }
+
+ private:
+  template <size_t kSpecRows, size_t kCount, size_t... kRow>
+  constexpr VlcTables(const uint8_t (&lens)[kSpecRows][kCount],
+                      const uint8_t (&bits)[kSpecRows][kCount],
+                      std::index_sequence<kRow...>)
+      : table{Vlc(lens[kRow], bits[kRow], (int)kCount)...} {}
+};
+
+static constexpr VlcTables<CoeffTokenVlc, 3> kCoeffTokenVlc(kCoeffTokenLen,
+                                                            kCoeffTokenBits);
+static constexpr ChromaDcCoeffTokenVlc kChromaDcCoeffTokenVlc(
+    kChromaDcCoeffTokenLen, kChromaDcCoeffTokenBits, 4 * 5);
+static constexpr VlcTables<TotalZerosVlc, 15> kTotalZerosVlc(kTotalZerosLen,
+                                                             kTotalZerosBits);
+static constexpr VlcTables<ChromaDcTotalZerosVlc, 3> kChromaDcTotalZerosVlc(
+    kChromaDcTotalZerosLen, kChromaDcTotalZerosBits);
+static constexpr VlcTables<RunBeforeVlc, 7> kRunBeforeVlc(kRunBeforeLen,
+                                                          kRunBeforeBits);
 
 /**
  * Decodes coeff_token (clause 9.2.1, Table 9-5), yielding TotalCoeff and
@@ -52,9 +115,7 @@ inline bool decodeCoeffToken(BitReader& br, int nC, uint32_t* totalCoeff,
                               uint32_t* trailingOnes) {
   if (nC == -1) {
     int idx;
-    if (!decodeVlc(br, kChromaDcCoeffTokenLen, kChromaDcCoeffTokenBits, 20, 8,
-                    &idx))
-      return false;
+    if (!kChromaDcCoeffTokenVlc.decode(br, &idx)) return false;
     *totalCoeff = (uint32_t)idx >> 2;
     *trailingOnes = (uint32_t)idx & 3;
     return true;
@@ -79,9 +140,7 @@ inline bool decodeCoeffToken(BitReader& br, int nC, uint32_t* totalCoeff,
   }
   int table = nCToCoeffTokenTable(nC);
   int idx;
-  if (!decodeVlc(br, kCoeffTokenLen[table], kCoeffTokenBits[table], 4 * 17,
-                  16, &idx))
-    return false;
+  if (!kCoeffTokenVlc[table].decode(br, &idx)) return false;
   *totalCoeff = (uint32_t)idx >> 2;
   *trailingOnes = (uint32_t)idx & 3;
   return true;
@@ -101,11 +160,10 @@ inline bool decodeLevels(BitReader& br, uint32_t totalCoeff,
 
   int suffixLength = (totalCoeff > 10 && trailingOnes < 3) ? 1 : 0;
   for (uint32_t i = trailingOnes; i < totalCoeff; i++) {
-    int levelPrefix = 0;
-    while (br.u(1) == 0) {
-      levelPrefix++;
-      if (br.error() || levelPrefix > 28) return false;
-    }
+    int levelPrefix = BitReader::leadingZeros(br.peek32());
+    if (levelPrefix > 28) return false;
+    br.skip(levelPrefix + 1);
+    if (br.error()) return false;
 
     int levelSuffixSize;
     if (levelPrefix == 14 && suffixLength == 0) {
@@ -167,14 +225,10 @@ inline bool decodeTotalZeros(BitReader& br, uint32_t totalCoeff,
   int idx;
   if (maxNumCoeff == 4) {
     if (totalCoeff < 1 || totalCoeff > 3) return false;
-    if (!decodeVlc(br, kChromaDcTotalZerosLen[totalCoeff - 1],
-                    kChromaDcTotalZerosBits[totalCoeff - 1], 4, 3, &idx))
-      return false;
+    if (!kChromaDcTotalZerosVlc[totalCoeff - 1].decode(br, &idx)) return false;
   } else {
     if (totalCoeff < 1 || totalCoeff > 15) return false;
-    if (!decodeVlc(br, kTotalZerosLen[totalCoeff - 1],
-                    kTotalZerosBits[totalCoeff - 1], 16, 9, &idx))
-      return false;
+    if (!kTotalZerosVlc[totalCoeff - 1].decode(br, &idx)) return false;
   }
   *zerosLeft = (uint32_t)idx;
   return true;
@@ -190,13 +244,8 @@ inline bool decodeTotalZeros(BitReader& br, uint32_t totalCoeff,
 inline bool decodeRunBefore(BitReader& br, uint32_t zerosLeft,
                              uint32_t* runBefore) {
   int idx;
-  if (zerosLeft < 7) {
-    if (!decodeVlc(br, kRunBeforeLen[zerosLeft - 1],
-                    kRunBeforeBits[zerosLeft - 1], 16, 3, &idx))
-      return false;
-  } else {
-    if (!decodeVlc(br, kRunBeforeLen[6], kRunBeforeBits[6], 16, 11, &idx))
-      return false;
+  if (!kRunBeforeVlc[(zerosLeft < 7 ? zerosLeft : 7) - 1].decode(br, &idx)) {
+    return false;
   }
   *runBefore = (uint32_t)idx;
   return true;
@@ -213,7 +262,7 @@ inline bool decodeRunBefore(BitReader& br, uint32_t zerosLeft,
  * success, even when 0 (used by the macroblock layer's non-zero-count
  * neighbor cache, MacroblockInfo::nnz).
  */
-inline bool residualBlockCavlc(BitReader& br, int nC, int maxNumCoeff,
+TINYH264_HOT bool residualBlockCavlc(BitReader& br, int nC, int maxNumCoeff,
                                 int32_t* coeffLevel, uint32_t* totalCoeffOut) {
   for (int i = 0; i < maxNumCoeff; i++) coeffLevel[i] = 0;
 

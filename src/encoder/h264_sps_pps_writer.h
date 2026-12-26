@@ -1,6 +1,7 @@
 #pragma once
+#include "encoder/h264_bitwriter.h"
+
 #include <stdint.h>
-#include "h264_bitwriter.h"
 
 /*
  * Header-only. SPS/PPS/slice-header emission - the encoder-side

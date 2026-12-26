@@ -1,9 +1,10 @@
 #pragma once
-#include <stdint.h>
-#include "MemoryResource.h"
-#include "h264_buffer.h"
+#include "common/h264_buffer.h"
+#include "common/h264_tables.h"
+#include "common/MemoryResource.h"
 #include "h264_config.h"
-#include "h264_tables.h"
+
+#include <stdint.h>
 
 /*
  * Header-only. Per-picture macroblock metadata: everything neighbor
@@ -34,14 +35,10 @@ enum MbType {
 };
 
 /**
- * Everything about a decoded macroblock that a *later* macroblock in the
- * same picture needs for spatial prediction: intra mode/CAVLC-nC context
- * (clause 9.2.1, 8.3), and (once the whole picture is reconstructed) the
- * per-4x4-block state the deblocking filter's boundary-strength
- * derivation reads (clause 8.7.2.1). One instance per macroblock,
- * persisted for the lifetime of the picture in MbInfoTable.
+ * MacroblockInfo without the motion vectors: the part which is reset at the
+ * start of each macroblock.
  */
-struct MacroblockInfo {
+struct MacroblockCoding {
   uint8_t type = kMbIntra4x4;
   uint8_t intra4x4PredMode[16] = {0};  ///< valid only if type == kMbIntra4x4
   uint8_t intra16x16PredMode = 0;      ///< valid only if type == kMbIntra16x16
@@ -64,6 +61,32 @@ struct MacroblockInfo {
    * 16 per spec (their coefficients are, in effect, maximally "coded").
    */
   uint8_t nnz[24] = {0};
+  /**
+   * True if one partition covers the whole macroblock (P_Skip, P_L0_16x16):
+   * all of mv[]/refIdx[] are equal, so that the deblocking filter doesn't
+   * have to compare them. Set by fillPartitionMv().
+   */
+  bool uniformMotion = false;
+
+  /**
+   * True for any of the three Intra macroblock types (as opposed to
+   * P_Skip/Inter), matching the spec's frequent "if( mb_type is Intra )"
+   * branches (e.g. clause 8.7.2.1 boundary strength derivation).
+   */
+  bool isIntra() const {
+    return type == kMbIntra4x4 || type == kMbIntra16x16 || type == kMbIntraPcm;
+  }
+};
+
+/**
+ * Everything about a decoded macroblock that a *later* macroblock in the
+ * same picture needs for spatial prediction: intra mode/CAVLC-nC context
+ * (clause 9.2.1, 8.3), and (once the whole picture is reconstructed) the
+ * per-4x4-block state the deblocking filter's boundary-strength
+ * derivation reads (clause 8.7.2.1). One instance per macroblock,
+ * persisted for the lifetime of the picture in MbInfoTable.
+ */
+struct MacroblockInfo : MacroblockCoding {
   /*
    * Motion vectors in quarter-luma-sample units, one per 4x4 block
    * (kBlk4x4X/Y order), valid only for kMbPSkip/kMbInter. All partition
@@ -79,15 +102,6 @@ struct MacroblockInfo {
    * kMbPSkip/kMbInter (always 0 for P_Skip, clause 8.4.1.1).
    */
   int8_t refIdx[16] = {0};
-
-  /**
-   * True for any of the three Intra macroblock types (as opposed to
-   * P_Skip/Inter), matching the spec's frequent "if( mb_type is Intra )"
-   * branches (e.g. clause 8.7.2.1 boundary strength derivation).
-   */
-  bool isIntra() const {
-    return type == kMbIntra4x4 || type == kMbIntra16x16 || type == kMbIntraPcm;
-  }
 };
 
 /**
@@ -138,7 +152,8 @@ class MbInfoTable {
    * reset() call reallocates at the new size.
    */
   void setMaxDimension(int maxWidth, int maxHeight) {
-    maxMbs_ = ((maxWidth + 15) / 16) * ((maxHeight + 15) / 16);
+    maxMbWidth_ = (maxWidth + 15) / 16;
+    maxMbs_ = maxMbWidth_ * ((maxHeight + 15) / 16);
     if (!sliceId_.empty()) {
       sliceId_.release();
       mb_.release();
@@ -146,8 +161,22 @@ class MbInfoTable {
   }
 
   /**
-   * Clears all per-macroblock state and marks every macroblock as
-   * "not yet decoded" (sliceId -1), ready to start a new picture of
+   * Switches between a table of the whole picture and one of the last
+   * kLastRows macroblock rows only, which is enough if the picture is
+   * deblocked while it is decoded (see decoder/h264_row_window.h), and small
+   * enough for fast memory. The storage comes from `memRes`. Releases the
+   * current one, so it must not be called within a picture.
+   */
+  void setLastRowsOnly(bool lastRowsOnly, MemoryResource& memRes) {
+    lastRowsOnly_ = lastRowsOnly;
+    rowMask_ = lastRowsOnly ? kLastRows - 1 : ~0;
+    sliceId_ = Buffer<int16_t>(memRes);
+    mb_ = Buffer<MacroblockInfo>(memRes);
+  }
+
+  /**
+   * Marks every macroblock as "not yet decoded" (sliceId -1; its info is
+   * cleared by beginMb()), ready to start a new picture of
    * `mbWidth` x `mbHeight` macroblocks. Allocates the backing storage
    * (at maxMbs_ capacity) on the first call; a no-op allocation-wise on
    * subsequent calls, so this doesn't reintroduce per-picture heap
@@ -160,7 +189,8 @@ class MbInfoTable {
    */
   bool reset(int mbWidth, int mbHeight) {
     if (sliceId_.empty()) {
-      bool ok = sliceId_.allocate(maxMbs_) && mb_.allocate(maxMbs_);
+      bool ok = sliceId_.allocate(maxMbs_) &&
+                mb_.allocate(lastRowsOnly_ ? kLastRows * maxMbWidth_ : maxMbs_);
       if (!ok) {
         sliceId_.release();
         mb_.release();
@@ -170,10 +200,7 @@ class MbInfoTable {
     mbWidth_ = mbWidth;
     mbHeight_ = mbHeight;
     int n = mbWidth * mbHeight;
-    for (int i = 0; i < n; i++) {
-      sliceId_[i] = -1;
-      mb_[i] = MacroblockInfo();
-    }
+    for (int i = 0; i < n; i++) sliceId_[i] = -1;
     return true;
   }
 
@@ -191,20 +218,25 @@ class MbInfoTable {
    * it visible to later decoded() / *Available() queries. Must be called
    * before decoding the macroblock's syntax (some of that syntax, e.g.
    * Intra4x4 mode prediction, queries this MB's own neighbors while
-   * still parsing this MB).
+   * still parsing this MB). Also resets the macroblock's info, except for
+   * mv[]/refIdx[]: nothing reads them unless the macroblock is Inter/P_Skip,
+   * and then they are written first.
    */
   void beginMb(int mbX, int mbY, int sliceId) {
     sliceId_[addr(mbX, mbY)] = sliceId;
+    static_cast<MacroblockCoding&>(at(mbX, mbY)) = MacroblockCoding();
   }
 
   /**
    * Mutable access to a macroblock's decoded info, for filling in as it
    * is decoded.
    */
-  MacroblockInfo& at(int mbX, int mbY) { return mb_[addr(mbX, mbY)]; }
+  MacroblockInfo& at(int mbX, int mbY) {
+    return mb_[addr(mbX, mbY & rowMask_)];
+  }
   /// const overload of at(), for neighbor lookups from later macroblocks.
   const MacroblockInfo& at(int mbX, int mbY) const {
-    return mb_[addr(mbX, mbY)];
+    return mb_[addr(mbX, mbY & rowMask_)];
   }
 
   /**
@@ -257,7 +289,11 @@ class MbInfoTable {
 
  private:
   int mbWidth_ = 0, mbHeight_ = 0;
+  static constexpr int kLastRows = 4;  ///< 3 are in use; must be a power of 2
+  int maxMbWidth_ = (H264_MAX_WIDTH + 15) / 16;
   int maxMbs_ = H264_MAX_MBS;
+  bool lastRowsOnly_ = false;
+  int rowMask_ = ~0;  ///< maps a row of the picture to one of mb_
   Buffer<int16_t> sliceId_;
   Buffer<MacroblockInfo> mb_;
 };

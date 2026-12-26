@@ -1,8 +1,9 @@
 #pragma once
-#include <stdint.h>
-#include <stddef.h>
+#include "common/h264_nal_types.h"
 #include "h264_config.h"
-#include "../common/h264_nal_types.h"
+
+#include <stddef.h>
+#include <stdint.h>
 
 namespace tinyh264 {
 

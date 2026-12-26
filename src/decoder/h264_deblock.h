@@ -1,15 +1,19 @@
 #pragma once
+#include "common/h264_frame.h"
+#include "common/h264_mb_info.h"
+#include "common/h264_transform.h"
+#include "decoder/h264_deblock_pie.h"  // EdgeFilter
+#include "decoder/h264_macroblock.h"  // kInvBlk4x4
+#include "decoder/h264_sps_pps.h"
+#include "h264_config.h"  // TINYH264_HOT
+
 #include <stdint.h>
 #include <stdlib.h>  // abs()
-#include "../common/h264_frame.h"
-#include "h264_macroblock.h"  // kInvBlk4x4
-#include "../common/h264_mb_info.h"
-#include "h264_sps_pps.h"
-#include "../common/h264_transform.h"
 
 /*
- * Header-only. In-loop deblocking filter, ITU-T H.264 clause 8.7. Table
- * values (alpha/beta/tC0) cross-checked against FFmpeg's
+ * Header-only. In-loop deblocking filter, ITU-T H.264 clause 8.7. The sample
+ * filters are in h264_deblock_filter.h and h264_deblock_pie.h. Table values
+ * (alpha/beta/tC0) cross-checked against FFmpeg's
  * libavcodec/h264_loopfilter.c rather than transcribed from memory (same
  * rationale as h264_cavlc_tables.h / h264_tables.h).
  *
@@ -22,128 +26,19 @@
 
 namespace tinyh264 {
 
-/// alpha threshold (Table 8-16), indexed by indexA = Clip3(0,51,qPav+FilterOffsetA).
-static const uint8_t kDeblockAlpha[52] = {
-    0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
-    4,  4,  5,  6,  7,  8,  9,  10, 12, 13, 15, 17, 20, 22, 25, 28,
-    32, 36, 40, 45, 50, 56, 63, 71, 80, 90, 101, 113, 127, 144, 162, 182,
-    203, 226, 255, 255,
-};
-/// beta threshold (Table 8-16), indexed by indexB = Clip3(0,51,qPav+FilterOffsetB).
-static const uint8_t kDeblockBeta[52] = {
-    0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
-    2,  2,  2,  3,  3,  3,  3,  4,  4,  4,  6,  6,  7,  7,  8,  8,
-    9,  9,  10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16,
-    17, 17, 18, 18,
-};
 /**
- * tC0 (Table 8-17), indexed [indexA][bS], bS 0..3 (bS==0 never used - no
- * filtering at all; bS==4 uses the separate "strong" filter below, not
- * this table).
+ * The part of boundaryStrength() that depends on the motion: 1 if the 4x4
+ * blocks use different reference pictures or motion vectors that differ by a
+ * full sample or more, else 0.
  */
-static const int8_t kDeblockTc0[52][4] = {
-    {-1, 0, 0, 0}, {-1, 0, 0, 0}, {-1, 0, 0, 0}, {-1, 0, 0, 0},
-    {-1, 0, 0, 0}, {-1, 0, 0, 0}, {-1, 0, 0, 0}, {-1, 0, 0, 0},
-    {-1, 0, 0, 0}, {-1, 0, 0, 0}, {-1, 0, 0, 0}, {-1, 0, 0, 0},
-    {-1, 0, 0, 0}, {-1, 0, 0, 0}, {-1, 0, 0, 0}, {-1, 0, 0, 0},
-    {-1, 0, 0, 0}, {-1, 0, 0, 1}, {-1, 0, 0, 1}, {-1, 0, 0, 1},
-    {-1, 0, 0, 1}, {-1, 0, 1, 1}, {-1, 0, 1, 1}, {-1, 1, 1, 1},
-    {-1, 1, 1, 1}, {-1, 1, 1, 1}, {-1, 1, 1, 1}, {-1, 1, 1, 2},
-    {-1, 1, 1, 2}, {-1, 1, 1, 2}, {-1, 1, 1, 2}, {-1, 1, 2, 3},
-    {-1, 1, 2, 3}, {-1, 2, 2, 3}, {-1, 2, 2, 4}, {-1, 2, 3, 4},
-    {-1, 2, 3, 4}, {-1, 3, 3, 5}, {-1, 3, 4, 6}, {-1, 3, 4, 6},
-    {-1, 4, 5, 7}, {-1, 4, 5, 8}, {-1, 4, 6, 9}, {-1, 5, 7, 10},
-    {-1, 6, 8, 11}, {-1, 6, 8, 13}, {-1, 7, 10, 14}, {-1, 8, 11, 16},
-    {-1, 9, 12, 18}, {-1, 10, 13, 20}, {-1, 11, 15, 23}, {-1, 13, 17, 25},
-};
-
-/**
- * Clip3(lo, hi, v) as defined by clause 5.8, used throughout the filter
- * for both index/threshold clamping and sample-delta clamping.
- */
-inline int clip3(int lo, int hi, int v) { return v < lo ? lo : (v > hi ? hi : v); }
-
-/**
- * Filters one line of luma samples at consecutive `step` offsets from
- * `pix` (pix[-1*step]=p0, pix[0]=q0), clause 8.7.2.3 (bS<4, "Filtering
- * process for edges with bS less than 4") and 8.7.2.4 (bS==4, the
- * stronger "Filtering process for edges with bS equal to 4"). Gets the
- * full p1/p2 adjustments that filterEdgeChroma() below does not, since
- * only luma evaluates the ap/aq conditions for extending the filter to a
- * second sample on each side.
- */
-inline void filterEdgeLuma(uint8_t* pix, int step, int bS, int alpha,
-                            int beta, int tc0) {
-  int p0 = pix[-1 * step], p1 = pix[-2 * step], p2 = pix[-3 * step];
-  int q0 = pix[0], q1 = pix[1 * step], q2 = pix[2 * step];
-  if (abs(p0 - q0) >= alpha || abs(p1 - p0) >= beta || abs(q1 - q0) >= beta)
-    return;
-
-  if (bS < 4) {
-    bool ap = abs(p2 - p0) < beta;
-    bool aq = abs(q2 - q0) < beta;
-    int tc = tc0 + (ap ? 1 : 0) + (aq ? 1 : 0);
-    int delta = clip3(-tc, tc, (((q0 - p0) << 2) + (p1 - q1) + 4) >> 3);
-    pix[-1 * step] = clip255(p0 + delta);
-    pix[0] = clip255(q0 - delta);
-    if (ap) {
-      pix[-2 * step] = (uint8_t)(p1 + clip3(-tc0, tc0,
-                                             (p2 + ((p0 + q0 + 1) >> 1) -
-                                              2 * p1) >>
-                                                 1));
-    }
-    if (aq) {
-      pix[1 * step] = (uint8_t)(q1 + clip3(-tc0, tc0,
-                                            (q2 + ((p0 + q0 + 1) >> 1) -
-                                             2 * q1) >>
-                                                1));
-    }
-  } else {
-    bool ap = abs(p2 - p0) < beta;
-    bool aq = abs(q2 - q0) < beta;
-    bool strongCond = abs(p0 - q0) < ((alpha >> 2) + 2);
-    if (ap && strongCond) {
-      int p3 = pix[-4 * step];
-      pix[-1 * step] = (uint8_t)((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3);
-      pix[-2 * step] = (uint8_t)((p2 + p1 + p0 + q0 + 2) >> 2);
-      pix[-3 * step] = (uint8_t)((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3);
-    } else {
-      pix[-1 * step] = (uint8_t)((2 * p1 + p0 + q1 + 2) >> 2);
-    }
-    if (aq && strongCond) {
-      int q3 = pix[3 * step];
-      pix[0] = (uint8_t)((q2 + 2 * q1 + 2 * q0 + 2 * p0 + p1 + 4) >> 3);
-      pix[1 * step] = (uint8_t)((q2 + q1 + q0 + p0 + 2) >> 2);
-      pix[2 * step] = (uint8_t)((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3);
-    } else {
-      pix[0] = (uint8_t)((2 * q1 + q0 + p1 + 2) >> 2);
-    }
-  }
-}
-
-/**
- * Filters one line of chroma samples (one plane, Cb or Cr) at consecutive
- * `step` offsets from `pix`, clause 8.7.2.3/8.7.2.4's chromaEdgeFlag==1
- * case: only p0/q0 are ever modified (chroma has no p1/p2 "ap/aq"
- * strong-filter extension), and the bS==4 case always uses the simple
- * two-tap average rather than luma's 3-sample "strong" filter.
- */
-inline void filterEdgeChroma(uint8_t* pix, int step, int bS, int alpha,
-                              int beta, int tc0) {
-  int p0 = pix[-1 * step], p1 = pix[-2 * step];
-  int q0 = pix[0], q1 = pix[1 * step];
-  if (abs(p0 - q0) >= alpha || abs(p1 - p0) >= beta || abs(q1 - q0) >= beta)
-    return;
-
-  if (bS < 4) {
-    int tc = tc0 + 1;
-    int delta = clip3(-tc, tc, (((q0 - p0) << 2) + (p1 - q1) + 4) >> 3);
-    pix[-1 * step] = clip255(p0 + delta);
-    pix[0] = clip255(q0 - delta);
-  } else {
-    pix[-1 * step] = (uint8_t)((2 * p1 + p0 + q1 + 2) >> 2);
-    pix[0] = (uint8_t)((2 * q1 + q0 + p1 + 2) >> 2);
-  }
+inline int motionStrength(const MacroblockInfo& p, int pBlk,
+                          const MacroblockInfo& q, int qBlk) {
+  if (p.refIdx[pBlk] != q.refIdx[qBlk]) return 1;
+  int dx = p.mv[pBlk][0] - q.mv[qBlk][0];
+  int dy = p.mv[pBlk][1] - q.mv[qBlk][1];
+  if (dx < 0) dx = -dx;
+  if (dy < 0) dy = -dy;
+  return (dx >= 4 || dy >= 4) ? 1 : 0;
 }
 
 /**
@@ -167,12 +62,7 @@ inline int boundaryStrength(const MacroblockInfo& p, int pBlk,
                              bool isMbEdge) {
   if (p.isIntra() || q.isIntra()) return isMbEdge ? 4 : 3;
   if (p.nnz[pBlk] > 0 || q.nnz[qBlk] > 0) return 2;
-  if (p.refIdx[pBlk] != q.refIdx[qBlk]) return 1;
-  int dx = p.mv[pBlk][0] - q.mv[qBlk][0];
-  int dy = p.mv[pBlk][1] - q.mv[qBlk][1];
-  if (dx < 0) dx = -dx;
-  if (dy < 0) dy = -dy;
-  return (dx >= 4 || dy >= 4) ? 1 : 0;
+  return motionStrength(p, pBlk, q, qBlk);
 }
 
 /**
@@ -194,174 +84,176 @@ inline bool mbEdgeFilterable(const MacroblockInfo& mb, uint8_t mbSliceId,
   return true;
 }
 
+/// All bS values of an edge at once, to test them for "nothing to do".
+inline bool anyStrength(const uint8_t* bS) {
+  return (bS[0] | bS[1] | bS[2] | bS[3]) != 0;
+}
+
 /**
- * Filters an entire picture in place (clause 8.7's outer loop: every
- * macroblock in raster order, each MB's left then top edges - vertical
- * edges before horizontal, per spec - luma before chroma). Must run
- * after all slices of the picture have been fully reconstructed
- * (deblocking reads/writes across macroblock boundaries, so
- * partially-decoded neighbors would corrupt the result); called once per
- * completed picture from Decoder::decodeSlice(). `mbInfo` supplies both
+ * Filters the edges of one direction of a macroblock, luma or chroma. bS is
+ * indexed [edge][segment]. The luma edges 1 and 3 have no chroma counterpart.
+ */
+struct DeblockEdges {
+  uint8_t bS[4][4];
+
+  /**
+   * Derives bS for the macroblock `mb`. `neighbor` is the macroblock on the
+   * other side of edge 0, or nullptr if that edge is not to be filtered.
+   * `vertical`: vertical edges (neighbor = left), otherwise horizontal ones.
+   * Returns false if all of them are 0.
+   */
+  bool derive(const MacroblockInfo& mb, const MacroblockInfo* neighbor,
+              bool vertical) {
+    if (mb.isIntra()) {
+      setEdge(0, neighbor != nullptr ? 4 : 0);
+      for (int edge = 1; edge < 4; edge++) setEdge(edge, 3);
+      return true;
+    }
+    bool any = false;
+    // ELV1's shortcut: one motion vector and no residual -> no inner edges.
+    bool inner = true;
+    if (mb.uniformMotion) {
+      int coded = 0;
+      for (int i = 0; i < 16; i++) coded |= mb.nnz[i];
+      inner = coded != 0;
+    }
+    for (int edge = 0; edge < 4; edge++) {
+      if (edge == 0 ? neighbor == nullptr : !inner) {
+        setEdge(edge, 0);
+        continue;
+      }
+      if (edge == 0 && neighbor->isIntra()) {
+        setEdge(0, 4);
+        any = true;
+        continue;
+      }
+      const MacroblockInfo& p = edge == 0 ? *neighbor : mb;
+      const bool uniform = p.uniformMotion && mb.uniformMotion;
+      const int motion = uniform && edge == 0 ? motionStrength(p, 0, mb, 0) : 0;
+      for (int g = 0; g < 4; g++) {
+        int pEdge = (edge - 1) & 3;
+        int qBlk = vertical ? kInvBlk4x4[g][edge] : kInvBlk4x4[edge][g];
+        int pBlk = vertical ? kInvBlk4x4[g][pEdge] : kInvBlk4x4[pEdge][g];
+        int strength =
+            uniform ? ((p.nnz[pBlk] | mb.nnz[qBlk]) != 0 ? 2 : motion)
+                    : boundaryStrength(p, pBlk, mb, qBlk, edge == 0);
+        bS[edge][g] = (uint8_t)strength;
+        any = any || strength != 0;
+      }
+    }
+    return any;
+  }
+
+ private:
+  void setEdge(int edge, int strength) {
+    for (int g = 0; g < 4; g++) bS[edge][g] = (uint8_t)strength;
+  }
+};
+
+/**
+ * Filters one macroblock row in place (part of clause 8.7's outer loop:
+ * every macroblock in raster order, each MB's left then top edges - vertical
+ * edges before horizontal, per spec - luma before chroma). The rows must be
+ * filtered from top to bottom. Besides the row itself this changes the last 3
+ * luma and the last chroma line of the row above, so the row below must have
+ * been reconstructed before (its intra prediction uses the unfiltered last
+ * line), but isn't accessed. `mbInfo` supplies both
  * the per-macroblock coding state (mb_type, nnz, mv, qpY) boundaryStrength()
  * needs and the per-slice bookkeeping mbEdgeFilterable() needs for
  * disable_deblocking_filter_idc == 2.
  */
-inline void deblockPicture(Frame& frame, MbInfoTable& mbInfo,
-                            const Pps& pps) {
-  int mbWidth = mbInfo.mbWidth(), mbHeight = mbInfo.mbHeight();
+TINYH264_WARM void deblockMbRow(Frame& frame, MbInfoTable& mbInfo,
+                                const Pps& pps, int mbY) {
+  const int mbWidth = mbInfo.mbWidth();
+  const int strideY = frame.strideY, strideC = frame.strideC;
+  const int chromaOff = pps.chromaQpIndexOffset;
+  EdgeFilter filter;
 
-  for (int mbY = 0; mbY < mbHeight; mbY++) {
-    for (int mbX = 0; mbX < mbWidth; mbX++) {
-      MacroblockInfo& mb = mbInfo.at(mbX, mbY);
-      if (mb.disableDeblockIdc == 1) continue;
-      int mySliceId = mbInfo.sliceIdAt(mbX, mbY);
+  for (int mbX = 0; mbX < mbWidth; mbX++) {
+    const MacroblockInfo& mb = mbInfo.at(mbX, mbY);
+    if (mb.disableDeblockIdc == 1) continue;
+    uint8_t mySliceId = (uint8_t)mbInfo.sliceIdAt(mbX, mbY);
 
-      int alphaOff = mb.alphaC0OffsetDiv2 * 2;
-      int betaOff = mb.betaOffsetDiv2 * 2;
-      int qp = mb.qpY;
-      int cqp = chromaQp(qp, pps.chromaQpIndexOffset);
+    const int alphaOff = mb.alphaC0OffsetDiv2 * 2;
+    const int betaOff = mb.betaOffsetDiv2 * 2;
+    const int qp = mb.qpY;
+    const int cqp = chromaQp(qp, chromaOff);
 
-      bool leftEdgeOk =
-          mbX > 0 &&
-          mbEdgeFilterable(mb, (uint8_t)mySliceId, mbInfo, mbX - 1, mbY);
-      bool topEdgeOk =
-          mbY > 0 &&
-          mbEdgeFilterable(mb, (uint8_t)mySliceId, mbInfo, mbX, mbY - 1);
+    const MacroblockInfo* left =
+        mbX > 0 && mbEdgeFilterable(mb, mySliceId, mbInfo, mbX - 1, mbY)
+            ? &mbInfo.at(mbX - 1, mbY)
+            : nullptr;
+    const MacroblockInfo* top =
+        mbY > 0 && mbEdgeFilterable(mb, mySliceId, mbInfo, mbX, mbY - 1)
+            ? &mbInfo.at(mbX, mbY - 1)
+            : nullptr;
 
-      int px0 = mbX * 16, py0 = mbY * 16;
+    uint8_t* luma = frame.yRow(mbY * 16) + mbX * 16;
+    uint8_t* u = frame.uRow(mbY * 8) + mbX * 8;
+    uint8_t* v = frame.vRow(mbY * 8) + mbX * 8;
+    const DeblockThresholds inner(qp, alphaOff, betaOff);
+    const DeblockThresholds innerC(cqp, alphaOff, betaOff);
 
-      /*
-       * --- Luma vertical edges (step=1 across the row); bS is computed
-       *     per 4x4 *row group* (not once for the whole 16px edge) since
-       *     Inter macroblocks can have different coefficients/motion per
-       *     4x4 block along the same edge. --------------------------------
-       */
-      for (int edge = 0; edge < 4; edge++) {
-        bool isMbEdge = (edge == 0);
-        if (isMbEdge && !leftEdgeOk) continue;
-        int ex = px0 + edge * 4;
-        const MacroblockInfo* pMb = isMbEdge ? &mbInfo.at(mbX - 1, mbY) : &mb;
-        int qpNeighbor = isMbEdge ? pMb->qpY : qp;
-        int qpAvg = (qp + qpNeighbor + 1) >> 1;
-        int indexA = clip3(0, 51, qpAvg + alphaOff);
-        int indexB = clip3(0, 51, qpAvg + betaOff);
-        int alpha = kDeblockAlpha[indexA];
-        int beta = kDeblockBeta[indexB];
-        if (alpha == 0) continue;
-        for (int g = 0; g < 4; g++) {
-          int qBlk = kInvBlk4x4[g][edge];
-          int pBlk = isMbEdge ? kInvBlk4x4[g][3] : kInvBlk4x4[g][edge - 1];
-          int bS = boundaryStrength(*pMb, pBlk, mb, qBlk, isMbEdge);
-          if (bS == 0) continue;
-          int tc0 = kDeblockTc0[indexA][bS < 4 ? bS : 0];
-          for (int y = g * 4; y < g * 4 + 4; y++) {
-            filterEdgeLuma(frame.yRow(py0 + y) + ex, 1, bS, alpha, beta, tc0);
-          }
+    /*
+     * Vertical edges (filtering along the rows), then horizontal ones. bS
+     * is derived per 4x4 *segment* of an edge, since Inter macroblocks can
+     * have different coefficients/motion per 4x4 block along it.
+     *
+     * Chroma: MB-boundary edge + one internal edge per direction (4:2:0,
+     * 4x4 chroma transform blocks in an 8x8 area). Reuses the bS of the
+     * co-located *luma* edge (clause 8.7.2.1 defines bS from luma
+     * properties even when filtering chroma). Chroma MB height/width (8)
+     * is exactly half luma's (16), so each of the 4 luma segments along an
+     * edge maps 1:1 to a 2-sample chroma segment - *all four* bS values are
+     * used, not just every other one (see FFmpeg's h264_loop_filter_chroma:
+     * 4 groups x inner_iters=2). Uses the chroma QP, averaged with the
+     * neighbor's chroma QP. Luma and chroma are independent planes, so it
+     * doesn't matter that both are done per direction here.
+     */
+    for (int direction = 0; direction < 2; direction++) {
+      const bool vertical = direction == 0;
+      const MacroblockInfo* neighbor = vertical ? left : top;
+      DeblockEdges edges;
+      if (!edges.derive(mb, neighbor, vertical)) continue;
+
+      const int across = vertical ? 1 : strideY;
+      const int acrossC = vertical ? 1 : strideC;
+
+      if (anyStrength(edges.bS[0])) {
+        const DeblockThresholds outer((qp + neighbor->qpY + 1) >> 1,
+                                      alphaOff, betaOff);
+        if (outer.active()) {
+          filter.luma(luma, strideY, vertical, edges.bS[0], outer);
+        }
+        const DeblockThresholds outerC(
+            (cqp + chromaQp(neighbor->qpY, chromaOff) + 1) >> 1, alphaOff,
+            betaOff);
+        if (outerC.active()) {
+          filter.chroma(u, v, strideC, vertical, edges.bS[0], outerC);
         }
       }
-      // --- Luma horizontal edges (step=strideY down the column) ----------
-      for (int edge = 0; edge < 4; edge++) {
-        bool isMbEdge = (edge == 0);
-        if (isMbEdge && !topEdgeOk) continue;
-        int ey = py0 + edge * 4;
-        const MacroblockInfo* pMb = isMbEdge ? &mbInfo.at(mbX, mbY - 1) : &mb;
-        int qpNeighbor = isMbEdge ? pMb->qpY : qp;
-        int qpAvg = (qp + qpNeighbor + 1) >> 1;
-        int indexA = clip3(0, 51, qpAvg + alphaOff);
-        int indexB = clip3(0, 51, qpAvg + betaOff);
-        int alpha = kDeblockAlpha[indexA];
-        int beta = kDeblockBeta[indexB];
-        if (alpha == 0) continue;
-        for (int g = 0; g < 4; g++) {
-          int qBlk = kInvBlk4x4[edge][g];
-          int pBlk = isMbEdge ? kInvBlk4x4[3][g] : kInvBlk4x4[edge - 1][g];
-          int bS = boundaryStrength(*pMb, pBlk, mb, qBlk, isMbEdge);
-          if (bS == 0) continue;
-          int tc0 = kDeblockTc0[indexA][bS < 4 ? bS : 0];
-          for (int x = g * 4; x < g * 4 + 4; x++) {
-            filterEdgeLuma(frame.yRow(ey) + px0 + x, frame.strideY, bS, alpha,
-                            beta, tc0);
-          }
+      if (inner.active()) {
+        for (int edge = 1; edge < 4; edge++) {
+          if (!anyStrength(edges.bS[edge])) continue;
+          filter.luma(luma + edge * 4 * across, strideY, vertical,
+                      edges.bS[edge], inner);
         }
       }
-
-      /*
-       * --- Chroma: MB-boundary edge + one internal edge per direction
-       *     (4:2:0, 4x4 chroma transform blocks in an 8x8 area). Reuses
-       *     the bS computed from the co-located *luma* block pair (clause
-       *     8.7.2.1 defines bS from luma properties even when filtering
-       *     chroma). Chroma MB height/width (8) is exactly half luma's
-       *     (16), so each of the 4 luma groups along an edge (bS[0..3],
-       *     4 luma rows/cols each) maps 1:1 to a 2-sample chroma segment -
-       *     *all four* bS values are used, not just every other one (see
-       *     FFmpeg's h264_loop_filter_chroma: 4 groups x inner_iters=2).
-       *     Uses the chroma QP (cqp), averaged with the neighbor's chroma
-       *     QP.
-       */
-      int cpx0 = mbX * 8, cpy0 = mbY * 8;
-      for (int edge = 0; edge < 2; edge++) {
-        bool isMbEdge = (edge == 0);
-        if (isMbEdge && !leftEdgeOk) continue;
-        int ex = cpx0 + edge * 4;
-        int lumaEdge = edge * 2;
-        const MacroblockInfo* pMb = isMbEdge ? &mbInfo.at(mbX - 1, mbY) : &mb;
-        int qpNeighbor =
-            isMbEdge
-                ? chromaQp(pMb->qpY, pps.chromaQpIndexOffset)
-                : cqp;
-        int qpAvg = (cqp + qpNeighbor + 1) >> 1;
-        int indexA = clip3(0, 51, qpAvg + alphaOff);
-        int indexB = clip3(0, 51, qpAvg + betaOff);
-        int alpha = kDeblockAlpha[indexA];
-        int beta = kDeblockBeta[indexB];
-        if (alpha == 0) continue;
-        for (int g = 0; g < 4; g++) {
-          int qBlk = kInvBlk4x4[g][lumaEdge];
-          int pBlk = isMbEdge ? kInvBlk4x4[g][3] : kInvBlk4x4[g][lumaEdge - 1];
-          int bS = boundaryStrength(*pMb, pBlk, mb, qBlk, isMbEdge);
-          if (bS == 0) continue;
-          int tc0 = kDeblockTc0[indexA][bS < 4 ? bS : 0];
-          for (int plane = 0; plane < 2; plane++) {
-            uint8_t* base = plane == 0 ? frame.u() : frame.v();
-            for (int y = g * 2; y < g * 2 + 2; y++) {
-              filterEdgeChroma(base + (size_t)(cpy0 + y) * frame.strideC + ex,
-                                1, bS, alpha, beta, tc0);
-            }
-          }
-        }
-      }
-      for (int edge = 0; edge < 2; edge++) {
-        bool isMbEdge = (edge == 0);
-        if (isMbEdge && !topEdgeOk) continue;
-        int ey = cpy0 + edge * 4;
-        int lumaEdge = edge * 2;
-        const MacroblockInfo* pMb = isMbEdge ? &mbInfo.at(mbX, mbY - 1) : &mb;
-        int qpNeighbor =
-            isMbEdge
-                ? chromaQp(pMb->qpY, pps.chromaQpIndexOffset)
-                : cqp;
-        int qpAvg = (cqp + qpNeighbor + 1) >> 1;
-        int indexA = clip3(0, 51, qpAvg + alphaOff);
-        int indexB = clip3(0, 51, qpAvg + betaOff);
-        int alpha = kDeblockAlpha[indexA];
-        int beta = kDeblockBeta[indexB];
-        if (alpha == 0) continue;
-        for (int g = 0; g < 4; g++) {
-          int qBlk = kInvBlk4x4[lumaEdge][g];
-          int pBlk = isMbEdge ? kInvBlk4x4[3][g] : kInvBlk4x4[lumaEdge - 1][g];
-          int bS = boundaryStrength(*pMb, pBlk, mb, qBlk, isMbEdge);
-          if (bS == 0) continue;
-          int tc0 = kDeblockTc0[indexA][bS < 4 ? bS : 0];
-          for (int plane = 0; plane < 2; plane++) {
-            uint8_t* base = plane == 0 ? frame.u() : frame.v();
-            for (int x = g * 2; x < g * 2 + 2; x++) {
-              filterEdgeChroma(base + (size_t)ey * frame.strideC + cpx0 + x,
-                                frame.strideC, bS, alpha, beta, tc0);
-            }
-          }
-        }
+      if (innerC.active() && anyStrength(edges.bS[2])) {
+        filter.chroma(u + 4 * acrossC, v + 4 * acrossC, strideC, vertical,
+                      edges.bS[2], innerC);
       }
     }
+  }
+}
+
+/**
+ * Filters an entire picture in place, after all of its slices have been
+ * reconstructed.
+ */
+inline void deblockPicture(Frame& frame, MbInfoTable& mbInfo, const Pps& pps) {
+  for (int mbY = 0; mbY < mbInfo.mbHeight(); mbY++) {
+    deblockMbRow(frame, mbInfo, pps, mbY);
   }
 }
 

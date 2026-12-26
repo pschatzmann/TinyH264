@@ -1,91 +1,79 @@
 # Preparing input with ffmpeg
 
-This decoder only implements a deliberately small subset of H.264 (see
-[Scope](scope.md)); source video needs to be transcoded to match it. The
-command below (verified against this decoder, not just written from spec
-memory - including re-verifying after the reference-frame changes below)
-produces a compatible stream from any input `ffmpeg` can read:
+The decoder supports a part of H.264 (see [Scope](scope.md)), so most videos have
+to be converted first. This command works with any input ffmpeg can read:
 
 ```sh
-ffmpeg -i input.mp4 \
+ffmpeg -i input.mp4 -an \
   -vf scale=176:144 -pix_fmt yuv420p \
-  -c:v libx264 -profile:v baseline -level 3.0 \
-  -g 25 \
+  -c:v libx264 -profile:v baseline \
+  -x264-params ref=1 -g 25 \
   -f h264 output.264
 ```
 
-What each part is doing, and why it's required rather than just a good
-default:
+| Option | Meaning |
+|---|---|
+| `-an` | no audio |
+| `-vf scale=176:144` | the size of the pictures. It must not exceed the decoder's `setMaxDimension()` (320x240 by default). Use multiples of 16, otherwise the decoded picture has [additional rows or columns](decoding.md#picture-size) |
+| `-pix_fmt yuv420p` | the only color format supported |
+| `-profile:v baseline` | turns off everything the decoder doesn't support: B pictures, CABAC, the 8x8 transform and weighted prediction |
+| `-x264-params ref=1` | one reference picture. This needs the least memory, together with `setMaxRefFrames(1)`; see below |
+| `-g 25` | an I picture at least every 25 pictures. A smaller value makes the file larger, but a player recovers faster from lost data |
+| `-f h264` | a raw stream (Annex B) instead of a container. The decoder can't read MP4 or MKV files |
 
-- **`-f h264` (and a plain `output.264`/`.h264` filename)** - forces
-  ffmpeg's *raw Annex-B* H.264 muxer, i.e. NAL units delimited by
-  `00 00 01`/`00 00 00 01` start codes. This is the only container this
-  decoder understands (`h264_nal.h`'s `NalReader`) - muxing into
-  `.mp4`/`.mkv`/etc. instead stores NALs length-prefixed with no start
-  codes, which this decoder cannot parse directly (you'd need to
-  demux/repackage first).
-- **`-profile:v baseline`** - by itself already forces off everything
-  this decoder doesn't implement *except* the reference-frame count (see
-  below): no B-slices, no CABAC, no 8x8 transform, no weighted
-  prediction - these are hard restrictions of H.264's Baseline profile
-  itself (profile_idc 66), not just x264 defaults, so no separate
-  `-x264-params` overrides are needed for them (confirmed via `ffprobe
-  -show_streams output.264 | grep profile` reading
-  `profile=Constrained Baseline`, and by decoding the result through this
-  decoder). An older version of this recipe also passed
-  `-x264-params cabac=0:bframes=0:weightp=0:8x8dct=0` explicitly - still
-  harmless if you're used to writing it, just redundant.
-- **Reference frame count** - the one thing `-profile:v baseline` does
-  *not* constrain (Baseline still permits multiple reference pictures).
-  This decoder supports up to `H264_MAX_REF_FRAMES` (default 3) stored
-  references, matching ffmpeg's own default `-preset medium` - so as of
-  that default preset, no extra flag is needed here either. This stops
-  being true if you pick a slower preset: `-preset slow`/`slower`/
-  `veryslow`/`placebo` use 5/6/8/16 reference frames respectively
-  (verified via `ffmpeg -i output.264 -c copy -bsf:v trace_headers -f
-  null - 2>&1 | grep max_num_ref_frames` across presets), all above the
-  default cap - such a stream is rejected as `kUnsupported` unless you
-  either add `-x264-params ref=N` (N <= `H264_MAX_REF_FRAMES`) at encode
-  time, or raise `H264_MAX_REF_FRAMES` in `h264_config.h` and rebuild.
-  Memory-constrained targets can go the other way and pass `ref=1` to
-  minimize picture-buffer RAM regardless of `H264_MAX_REF_FRAMES` - see
-  [Memory budget](memory-budget.md) and `TinyH264Decoder::setMaxRefFrames()`
-  in [Decoding](decoding.md#accessing-pixel-data).
-- **`-pix_fmt yuv420p`** - 4:2:0 chroma subsampling; the only chroma
-  format this decoder's SPS parser accepts (`chromaFormatIdc != 1` is
-  flagged unsupported in `h264_sps_pps.h`).
-- **`-vf scale=176:144`** - match `H264_MAX_WIDTH`/`H264_MAX_HEIGHT` in
-  `h264_config.h` (QCIF by default; raise both the encode resolution and
-  those constants together if targeting a board with more RAM/PSRAM -
-  see [Memory budget](memory-budget.md)). Both dimensions must already be
-  multiples of 16 (QCIF is); ffmpeg will not pad a non-multiple-of-16
-  size for you here.
-- **`-g 25`** - GOP length / keyframe interval (one IDR frame every 25
-  pictures here). Any value works; a shorter GOP means more I-frames
-  (larger file, cheaper to seek/recover from a dropped frame), a longer
-  one means more P-frames (smaller file, but every picture after the IDR
-  depends on unbroken decode of everything before it, and errors in one
-  picture propagate into every picture referencing it afterward).
+## Reference pictures
 
-To also disable the in-loop deblocking filter (useful when isolating
-whether a decode mismatch is in prediction/motion/CAVLC vs. specifically
-the deblocking filter - the same reason this project's own test suite has
-`test_decode_multiframe_nodbf.cpp` alongside the deblocking-enabled
-version), add `-x264-params deblock=0`:
+The Baseline Profile doesn't limit their number to what the decoder supports.
+Without `ref=1` it depends on the preset:
+
+| `-preset` | Reference pictures | |
+|---|---|---|
+| `ultrafast` | 1 | |
+| `fast` | 2 | |
+| `medium` (default) | 3 | the decoder's default maximum |
+| `slow` | 5 | needs a larger `H264_MAX_REF_FRAMES` |
+| `slower` | 8 | " |
+| `veryslow` | 16 | " |
+| `placebo` | 16 | " |
+
+More of them make the file a little smaller. See
+[Reference pictures](decoding.md#reference-pictures) for how to check a file and
+set the maximum.
+
+## Quality and speed
+
+`-crf 23` is the default quality; a higher number means a smaller file. Smaller
+files are also faster to decode.
+
+`-x264-params ref=1:deblock=0` turns off the deblocking filter. Decoding is
+faster then, but the edges of the blocks become visible, mostly at low quality.
+The decoder detects this automatically.
+
+If a picture is larger than 32 KB, `#define H264_MAX_NAL_SIZE` with a larger
+value before the `#include`, or let x264 split the pictures into smaller
+units: `-x264-params ref=1:slice-max-size=30000`.
+
+## Existing files
+
+If a video is already in the Baseline Profile, it can be extracted without
+converting it:
 
 ```sh
--x264-params deblock=0
+ffmpeg -i input.mp4 -an -c:v copy -bsf:v h264_mp4toannexb -f h264 output.264
 ```
 
-The decoder handles both cases automatically (`disable_deblocking_filter_
-idc` is read per-slice from the bitstream, see `h264_deblock.h`) - no
-code change needed to feed it a deblock-disabled stream.
+To see the profile and size of a file:
 
-To generate a synthetic test clip instead of transcoding a real file
-(handy for a quick smoke test with no source video on hand):
+```sh
+ffprobe -v error -select_streams v -show_entries stream=profile,width,height input.mp4
+```
+
+It must be `Constrained Baseline` or `Baseline`.
+
+## A test video
 
 ```sh
 ffmpeg -f lavfi -i testsrc=size=176x144:rate=25:duration=2 \
-  -pix_fmt yuv420p -c:v libx264 -profile:v baseline -level 3.0 \
-  -g 25 -f h264 test.264
+  -pix_fmt yuv420p -c:v libx264 -profile:v baseline \
+  -x264-params ref=1 -g 25 -f h264 test.264
 ```

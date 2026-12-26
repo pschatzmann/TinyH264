@@ -1,9 +1,10 @@
 #pragma once
+#include "common/h264_buffer.h"
+#include "common/MemoryResource.h"
+#include "h264_config.h"
+
 #include <stdint.h>
 #include <string.h>
-#include "MemoryResource.h"
-#include "h264_buffer.h"
-#include "h264_config.h"
 
 /*
  * Header-only. A single YUV 4:2:0 planar picture buffer, MB-aligned
@@ -103,6 +104,12 @@ struct Frame {
   int height = 0;  ///< coded (MB-aligned) luma height in samples
   int strideY = 0; ///< samples per luma row (== width; no row padding)
   int strideC = 0; ///< samples per chroma row (== width / 2)
+  /**
+   * Picture line stored in the first luma row of the buffer (chroma: half of
+   * it, so it must be even). Always 0 for pictures; RowWindow
+   * (decoder/h264_row_window.h) holds only some lines of one.
+   */
+  int firstRow = 0;
 
   // Picture order / bookkeeping used by the reference-picture logic.
   uint32_t frameNum = 0;   ///< slice header frame_num of this picture (clause 7.4.3)
@@ -178,17 +185,35 @@ struct Frame {
   const uint8_t* v() const { return dataV.data(); }
 
   /// Pointer to the first luma sample of row `row`.
-  uint8_t* yRow(int row) { return y() + (size_t)row * strideY; }
+  __attribute__((always_inline))
+  uint8_t* yRow(int row) {
+    return y() + (row - firstRow) * strideY;
+  }
   /// Pointer to the first Cb sample of chroma row `row`.
-  uint8_t* uRow(int row) { return u() + (size_t)row * strideC; }
+  __attribute__((always_inline))
+  uint8_t* uRow(int row) {
+    return u() + (row - firstRow / 2) * strideC;
+  }
   /// Pointer to the first Cr sample of chroma row `row`.
-  uint8_t* vRow(int row) { return v() + (size_t)row * strideC; }
+  __attribute__((always_inline))
+  uint8_t* vRow(int row) {
+    return v() + (row - firstRow / 2) * strideC;
+  }
   /// const overload of yRow(), for reading a reference picture.
-  const uint8_t* yRow(int row) const { return y() + (size_t)row * strideY; }
+  __attribute__((always_inline))
+  const uint8_t* yRow(int row) const {
+    return y() + (row - firstRow) * strideY;
+  }
   /// const overload of uRow(), for reading a reference picture.
-  const uint8_t* uRow(int row) const { return u() + (size_t)row * strideC; }
+  __attribute__((always_inline))
+  const uint8_t* uRow(int row) const {
+    return u() + (row - firstRow / 2) * strideC;
+  }
   /// const overload of vRow(), for reading a reference picture.
-  const uint8_t* vRow(int row) const { return v() + (size_t)row * strideC; }
+  __attribute__((always_inline))
+  const uint8_t* vRow(int row) const {
+    return v() + (row - firstRow / 2) * strideC;
+  }
 
   /**
    * Deep-copies `other`'s dimensions and sample data into this Frame.

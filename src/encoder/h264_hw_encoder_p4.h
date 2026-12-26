@@ -127,8 +127,9 @@
 #pragma GCC push_options
 #pragma GCC reset_options
 
-#include <cstdint>
-#include <cstring>
+#include "encoder/h264_bitwriter.h"
+#include "encoder/h264_encoder.h"
+#include "encoder/h264_sps_pps_writer.h"
 
 #include "esp_cache.h"
 #include "esp_heap_caps.h"
@@ -137,9 +138,8 @@
 #include "freertos/semphr.h"
 #include "soc/interrupts.h"
 
-#include "h264_bitwriter.h"
-#include "h264_encoder.h"
-#include "h264_sps_pps_writer.h"
+#include <cstdint>
+#include <cstring>
 
 namespace tinyh264 {
 namespace hw_p4_detail {
@@ -428,8 +428,8 @@ inline void h264SetRoiFixedQpPassthroughCtrl1() {
 
 /// Ported from `h264_ll_set_decimate_score()`. A REAL, previously-missing
 /// piece of `HwEncoderP4::open()`'s setup, found via
-/// `encodeDiagnostic()`'s FSM trace (see this project's own README.md/
-/// git history for that investigation): Espressif's own driver always
+/// `encodeDiagnostic()`'s FSM trace (see
+/// docs/esp32-p4-hardware-encoder-investigation.md): Espressif's own driver always
 /// explicitly writes this before ever starting an encode (defaults
 /// `H264_SCORE_LUMA=6`/`H264_SCORE_CHROMA=7` - not 0), but this port
 /// never had until now, leaving it at the hardware's own power-on-reset
@@ -911,13 +911,16 @@ class HwEncoderP4 : public SoftwareEncoder {
    * SoftwareEncoder's constructor - see its own comment; used for the
    * inherited software-fallback picture buffers, not by the hardware
    * path itself, which manages its own DMA buffers via heap_caps_malloc
-   * in open()/close() below). `width`/`height`/`keyframeInterval` are
+   * in open()/close() below). `motionComp` is only used by the software
+   * fallback, too. `width`/`height`/`keyframeInterval` are
    * the same optional pre-configuration SoftwareEncoder's own
    * constructor takes.
    */
   explicit HwEncoderP4(MemoryResource& memRes, int width = 0,
-                        int height = 0, int keyframeInterval = 0)
-      : SoftwareEncoder(memRes, width, height, keyframeInterval) {}
+                        int height = 0, int keyframeInterval = 0,
+                        MotionCompensation& motionComp =
+                            defaultMotionCompensation())
+      : SoftwareEncoder(memRes, width, height, keyframeInterval, motionComp) {}
 
   ~HwEncoderP4() { close(); }
 
@@ -1396,7 +1399,7 @@ class HwEncoderP4 : public SoftwareEncoder {
       // esp_h264_enc_hw_set_slice()'s hardcoded db_ena=true) - being
       // tested here as a hypothesis for the slice-header-bit-length
       // mismatch fed into the 8-byte-alignment register split, see
-      // README's investigation history.
+      // docs/esp32-p4-hardware-encoder-investigation.md.
       writePpsRbsp(ppsBw, hwQp_, /*dbEna=*/true);
       n = writeNalUnit(dst + o, dstCapacity - o, /*nalRefIdc=*/3,
                         /*nalType=*/8, rbsp, ppsBw.bytesWritten());

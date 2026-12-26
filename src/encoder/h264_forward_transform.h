@@ -1,7 +1,8 @@
 #pragma once
+#include "common/h264_tables.h"
+#include "common/h264_transform.h"
+
 #include <stdint.h>
-#include "../common/h264_tables.h"
-#include "../common/h264_transform.h"
 
 /*
  * Header-only. Forward (encoder-side) transform + quantization, the
@@ -75,7 +76,7 @@ inline void subtractBlock4x4(const uint8_t* src, int srcStride,
  */
 inline void forwardDct4x4(int32_t* block) {
   int32_t tmp[16];
-  // Pass 1: transform each column (matches idct4x4()'s first pass axis).
+  // Pass 1: transform each column.
   for (int i = 0; i < 4; i++) {
     int32_t d0 = block[i + 0 * 4], d1 = block[i + 1 * 4];
     int32_t d2 = block[i + 2 * 4], d3 = block[i + 3 * 4];
@@ -86,7 +87,7 @@ inline void forwardDct4x4(int32_t* block) {
     tmp[i + 2 * 4] = s03 - s12;
     tmp[i + 3 * 4] = d03 - 2 * d12;
   }
-  // Pass 2: transform each row (matches idct4x4()'s second pass axis).
+  // Pass 2: transform each row.
   for (int i = 0; i < 4; i++) {
     int32_t d0 = tmp[i * 4 + 0], d1 = tmp[i * 4 + 1];
     int32_t d2 = tmp[i * 4 + 2], d3 = tmp[i * 4 + 3];

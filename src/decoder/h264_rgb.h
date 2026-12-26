@@ -1,7 +1,8 @@
 #pragma once
+#include "common/h264_frame.h"
+#include "common/h264_transform.h"  // clip255
+
 #include <stdint.h>
-#include "../common/h264_frame.h"
-#include "../common/h264_transform.h"  // clip255
 
 /*
  * Header-only. Converts a decoded YUV 4:2:0 planar picture to RGB565,

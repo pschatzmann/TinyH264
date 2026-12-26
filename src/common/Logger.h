@@ -2,7 +2,6 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
-
 #ifdef ARDUINO
 #include <Print.h>
 #endif

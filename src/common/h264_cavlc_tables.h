@@ -10,9 +10,8 @@
  * Niedermayer et al.) rather than from memory, to avoid silent transcription
  * errors in these exact bit-pattern constants; cross-checked against the
  * spec's combinatorial structure (see h264_cavlc.h). Layout kept as
- * {length, bits} pairs so a small generic prefix-code matcher (see
- * decodeVlc() in h264_cavlc.h) can decode any of them without per-table
- * special-casing.
+ * {length, bits} pairs: the encoder writes them as they are, the decoder's
+ * lookup tables are generated from them (see VlcTable in h264_cavlc.h).
  */
 
 namespace tinyh264 {
@@ -23,7 +22,7 @@ namespace tinyh264 {
  * Table 3 (nC>=8) is a closed-form FLC, not actually looked up via this
  * array, but is included for completeness/self-checking.
  */
-static const uint8_t kCoeffTokenLen[4][4 * 17] = {
+static constexpr uint8_t kCoeffTokenLen[4][4 * 17] = {
     {
         1, 0, 0, 0,
         6, 2, 0, 0,     8, 6, 3, 0,     9, 8, 7, 5,    10, 9, 8, 6,
@@ -54,7 +53,7 @@ static const uint8_t kCoeffTokenLen[4][4 * 17] = {
     }
 };
 
-static const uint8_t kCoeffTokenBits[4][4 * 17] = {
+static constexpr uint8_t kCoeffTokenBits[4][4 * 17] = {
     {
         1, 0, 0, 0,
         5, 1, 0, 0,     7, 4, 1, 0,     7, 6, 5, 3,     7, 6, 5, 3,
@@ -89,14 +88,14 @@ static const uint8_t kCoeffTokenBits[4][4 * 17] = {
  * Chroma DC (2x2, 4:2:0) coeff_token, indexed [TotalCoeff*4 + TrailingOnes],
  * TotalCoeff 0..4.
  */
-static const uint8_t kChromaDcCoeffTokenLen[4 * 5] = {
+static constexpr uint8_t kChromaDcCoeffTokenLen[4 * 5] = {
     2, 0, 0, 0,
     6, 1, 0, 0,
     6, 6, 3, 0,
     6, 7, 7, 6,
     6, 8, 8, 7,
 };
-static const uint8_t kChromaDcCoeffTokenBits[4 * 5] = {
+static constexpr uint8_t kChromaDcCoeffTokenBits[4 * 5] = {
     1, 0, 0, 0,
     7, 1, 0, 0,
     4, 6, 1, 0,
@@ -110,7 +109,7 @@ static const uint8_t kChromaDcCoeffTokenBits[4 * 5] = {
  * zeros_left == 0 with nothing coded, handled by the caller). Row i has
  * (16 - i) valid entries for total_zeros = 0 .. (15 - i).
  */
-static const uint8_t kTotalZerosLen[15][16] = {
+static constexpr uint8_t kTotalZerosLen[15][16] = {
     {1,3,3,4,4,5,5,6,6,7,7,8,8,9,9,9},
     {3,3,3,3,3,4,4,4,4,5,5,6,6,6,6},
     {4,3,3,3,4,4,3,3,4,5,5,6,5,6},
@@ -127,7 +126,7 @@ static const uint8_t kTotalZerosLen[15][16] = {
     {2,2,1},
     {1,1},
 };
-static const uint8_t kTotalZerosBits[15][16] = {
+static constexpr uint8_t kTotalZerosBits[15][16] = {
     {1,3,2,3,2,3,2,3,2,3,2,3,2,3,2,1},
     {7,6,5,4,3,5,4,3,2,3,2,3,2,1,0},
     {5,7,6,5,4,3,4,3,2,3,2,1,1,0},
@@ -149,12 +148,12 @@ static const uint8_t kTotalZerosBits[15][16] = {
  * total_zeros for chroma DC (2x2, 4:2:0) blocks (Table 9-9a). Row index =
  * TotalCoeff - 1 (TotalCoeff 1..3). Row i has (4 - i) valid entries.
  */
-static const uint8_t kChromaDcTotalZerosLen[3][4] = {
+static constexpr uint8_t kChromaDcTotalZerosLen[3][4] = {
     {1, 2, 3, 3},
     {1, 2, 2, 0},
     {1, 1, 0, 0},
 };
-static const uint8_t kChromaDcTotalZerosBits[3][4] = {
+static constexpr uint8_t kChromaDcTotalZerosBits[3][4] = {
     {1, 1, 1, 0},
     {1, 1, 0, 0},
     {1, 0, 0, 0},
@@ -165,7 +164,7 @@ static const uint8_t kChromaDcTotalZerosBits[3][4] = {
  * valid entries for run_before 0..(i+1)). Row 6 = the "more than 6" table,
  * 15 valid entries for run_before 0..14.
  */
-static const uint8_t kRunBeforeLen[7][16] = {
+static constexpr uint8_t kRunBeforeLen[7][16] = {
     {1,1},
     {1,2,2},
     {2,2,2,2},
@@ -174,7 +173,7 @@ static const uint8_t kRunBeforeLen[7][16] = {
     {2,3,3,3,3,3,3},
     {3,3,3,3,3,3,3,4,5,6,7,8,9,10,11},
 };
-static const uint8_t kRunBeforeBits[7][16] = {
+static constexpr uint8_t kRunBeforeBits[7][16] = {
     {1,0},
     {1,1,0},
     {3,2,1,0},

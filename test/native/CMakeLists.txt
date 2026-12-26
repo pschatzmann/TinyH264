@@ -17,9 +17,11 @@ set(TINYH264_TESTS
     test_decode_flat
     test_decode_flat_multi
     test_decode_iframe
+    test_decode_lowqp
     test_decode_multiframe
     test_decode_multiframe_nodbf
     test_decode_multiref
+    test_decode_subpartitions
     test_encode_autoframe
     test_encode_color_formats
     test_encode_i4x4
@@ -31,6 +33,7 @@ set(TINYH264_TESTS
     test_lifecycle
     test_logger_wiring
     test_max_dimension
+    test_motion_comp
     test_motion_search_fast
     test_motion_search_range
     test_nal
@@ -38,6 +41,7 @@ set(TINYH264_TESTS
     test_rgb565
     test_rgb666
     test_rgb888
+    test_row_window
     test_scale
     test_slice_header
     test_sps_pps

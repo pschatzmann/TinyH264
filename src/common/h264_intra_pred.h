@@ -1,12 +1,14 @@
 #pragma once
+#include "common/h264_frame.h"
+#include "common/h264_mb_info.h"
+#include "common/h264_tables.h"
+#include "h264_config.h"
+
 #include <stdint.h>
 #include <string.h>
 #ifdef TINYH264_DEBUG_MB
 #include <stdio.h>
 #endif
-#include "h264_frame.h"
-#include "h264_mb_info.h"
-#include "h264_tables.h"
 
 /*
  * Header-only. Intra prediction, ITU-T H.264 clause 8.3. Operates directly
@@ -142,7 +144,7 @@ inline Neighbors4x4 gatherNeighbors4x4(const Frame& f, int px, int py,
  * neighbors are available (clause 8.3.1.1), so only kI4Dc needs the
  * explicit availability branches.
  */
-inline void predictIntra4x4(Frame& f, int px, int py, int mode,
+TINYH264_WARM void predictIntra4x4(Frame& f, int px, int py, int mode,
                              const Neighbors4x4& n) {
   uint8_t pred[16];  // raster, [y*4+x]
   auto topAt = [&](int i) -> int { return i < 0 ? n.topLeft : n.top[i]; };
@@ -335,7 +337,7 @@ inline int planePredict(int x, int y, int size, const uint8_t* top,
  * explicitly since kI16Dc doesn't have that same guarantee at the whole-MB
  * level for the topAvail-only/leftAvail-only/neither cases).
  */
-inline void predictIntra16x16(Frame& f, int mbX, int mbY, int mode,
+TINYH264_WARM void predictIntra16x16(Frame& f, int mbX, int mbY, int mode,
                                bool leftAvail, bool topAvail,
                                bool topLeftAvail) {
   int px = mbX * 16, py = mbY * 16;
@@ -399,7 +401,7 @@ inline void predictIntra16x16(Frame& f, int mbX, int mbY, int mode,
  * is the combined average of top[4..7] AND left[4..7], not one side
  * alone - matching FFmpeg's pred8x8_dc/h264pred_template.c).
  */
-inline void predictIntraChromaPlane(uint8_t* plane, int stride, int px,
+TINYH264_WARM void predictIntraChromaPlane(uint8_t* plane, int stride, int px,
                                      int py, int mode, bool leftAvail,
                                      bool topAvail, bool topLeftAvail) {
   uint8_t top[8], left[8];
