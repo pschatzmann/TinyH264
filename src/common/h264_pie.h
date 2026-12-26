@@ -51,6 +51,8 @@ void h264_pie_jh16(void* tmp, const void* src, int rows, const void* k);
 void h264_pie_jv8(void* dst, const void* tmp, int dstStride, int h, const void* k);
 // Bilinear chroma; weights = {A, B, C, D, 32, -128}.
 void h264_pie_chroma8(void* dst, const void* src, int dstStride, int h, const int8_t* weights);
+// Sum of absolute differences, 16 pixels wide; block is aligned, stride 16.
+int h264_pie_sad16(const void* block, const void* ref, int refStride, int h, const void* k);
 // Copies blocks of 64 bytes, dst and src aligned. Forward, so dst < src may overlap.
 void h264_pie_copy_blocks64(void* dst, const void* src, int blocks);
 

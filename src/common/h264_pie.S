@@ -88,6 +88,39 @@ h264_pie_fetch32:
     retw.n
     .size   h264_pie_fetch32, .-h264_pie_fetch32
 
+// (block, ref, ref_stride, h, k): sum of absolute differences, 16 pixels wide,
+// aligned block with a stride of 16, unaligned ref. |a - b| = max - min, and
+// only the sums of these are needed. The minimum and maximum are for signed
+// values, so the pixels are converted by flipping the sign bit.
+    .align  4
+    .global h264_pie_sad16
+    .type   h264_pie_sad16, @function
+h264_pie_sad16:
+    entry   a1, 32
+    addi a7, a6, 64
+    ee.vld.128.ip q7, a7, 0     // sign flipper
+    ee.vld.128.ip q6, a6, 0     // 1
+    ee.zero.q q5
+    ee.notq q5, q5              // -1
+    ee.zero.accx
+    addi a4, a4, -16
+    ee.vld.128.ip q4, a2, 16
+    loopgtz a5, 1f
+    ee.ld.128.usar.ip q0, a3, 16
+    ee.vld.128.xp q1, a3, a4
+    ee.xorq q4, q4, q7
+    ee.src.q q2, q0, q1
+    ee.xorq q2, q2, q7
+    ee.vmax.s8 q3, q4, q2
+    ee.vmin.s8.ld.incp q4, a2, q2, q4, q2
+    ee.vmulas.s8.accx q3, q6
+    ee.vmulas.s8.accx q2, q5
+1:
+    movi.n a7, 0
+    ee.srs.accx a2, a7, 0
+    retw.n
+    .size   h264_pie_sad16, .-h264_pie_sad16
+
 // (dst, src, src_stride, h, k): unaligned 16 pixels -> intermediate buffer
     .align  4
     .global h264_pie_fetch16

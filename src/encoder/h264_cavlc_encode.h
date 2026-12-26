@@ -1,6 +1,7 @@
 #pragma once
 #include "common/h264_cavlc_tables.h"
 #include "encoder/h264_bitwriter.h"
+#include "h264_config.h"
 
 #include <stdint.h>
 
@@ -162,74 +163,55 @@ inline void encodeRunBefore(BitWriter& bw, uint32_t zerosLeft,
 
 /**
  * Full residual_block_cavlc() encode (clause 9.2, counterpart to
- * residualBlockCavlc() in decoder/h264_cavlc.h): encodes
- * coeffLevel[0..maxNumCoeff), indexed by scan position (0 = lowest
- * frequency/DC), zig-zag-to-scan-order mapping already applied by the
- * caller (see kZigZag4x4, h264_tables.h). `nC` is documented on
- * encodeCoeffToken() above.
+ * residualBlockCavlc() in decoder/h264_cavlc.h): encodes the maxNumCoeff
+ * coefficients coeffs[scan[0]], coeffs[scan[1]], ..., lowest frequency first.
+ * `nC` is documented on encodeCoeffToken() above. Returns the number of
+ * non-zero coefficients.
  *
- * Walks scan positions from the highest nonzero down to 0 - the same
- * order decodeLevels()/decodeRunBefore() consume, so `level[]`/
- * `runBefore[]` come out pre-arranged exactly as residualBlockCavlc()'s
- * decode-side reconstruction loop expects them, without needing to
- * separately re-derive the coeffNum/runVal index algebra that loop uses.
+ * Walks the scan positions from the highest nonzero down to 0 - the same
+ * order decodeLevels()/decodeRunBefore() consume.
  */
-inline void encodeResidualBlockCavlc(BitWriter& bw, int nC, int maxNumCoeff,
-                                      const int32_t* coeffLevel) {
-  int hi = -1;
-  for (int i = maxNumCoeff - 1; i >= 0; i--) {
-    if (coeffLevel[i] != 0) {
-      hi = i;
-      break;
-    }
-  }
-  if (hi < 0) {
+TINYH264_HOT_ENCODER int encodeResidualBlockCavlc(BitWriter& bw, int nC,
+                                           int maxNumCoeff,
+                                           const int32_t* coeffs,
+                                           const uint8_t* scan) {
+  int last = maxNumCoeff - 1;
+  while (last >= 0 && coeffs[scan[last]] == 0) last--;
+  if (last < 0) {
     encodeCoeffToken(bw, nC, 0, 0);
-    return;
+    return 0;
   }
 
   int32_t level[16];
-  uint32_t runBefore[16];
+  uint8_t position[16];
   uint32_t totalCoeff = 0;
-  int zerosRun = 0;
-  for (int i = hi; i >= 0; i--) {
-    if (coeffLevel[i] != 0) {
-      if (totalCoeff > 0) runBefore[totalCoeff - 1] = (uint32_t)zerosRun;
-      level[totalCoeff] = coeffLevel[i];
-      totalCoeff++;
-      zerosRun = 0;
-    } else {
-      zerosRun++;
+  for (int i = last; i >= 0; i--) {
+    int32_t c = coeffs[scan[i]];
+    if (c != 0) {
+      level[totalCoeff] = c;
+      position[totalCoeff++] = (uint8_t)i;
     }
   }
-  runBefore[totalCoeff - 1] = (uint32_t)zerosRun;  // zerosLeft (remainder)
 
   uint32_t trailingOnes = 0;
-  for (uint32_t i = 0; i < totalCoeff && i < 3; i++) {
-    if (level[i] == 1 || level[i] == -1) {
-      trailingOnes++;
-    } else {
-      break;
-    }
+  while (trailingOnes < totalCoeff && trailingOnes < 3 &&
+         (level[trailingOnes] == 1 || level[trailingOnes] == -1)) {
+    trailingOnes++;
   }
 
   encodeCoeffToken(bw, nC, totalCoeff, trailingOnes);
   encodeLevels(bw, totalCoeff, trailingOnes, level);
 
+  uint32_t zerosLeft = (uint32_t)last + 1 - totalCoeff;
   if ((int)totalCoeff < maxNumCoeff) {
-    uint32_t totalZeros = 0;
-    for (uint32_t i = 0; i < totalCoeff; i++) totalZeros += runBefore[i];
-    encodeTotalZeros(bw, totalCoeff, maxNumCoeff, totalZeros);
+    encodeTotalZeros(bw, totalCoeff, maxNumCoeff, zerosLeft);
   }
-
-  uint32_t zerosLeft = 0;
-  for (uint32_t i = 0; i < totalCoeff; i++) zerosLeft += runBefore[i];
-  for (uint32_t i = 0; i + 1 < totalCoeff; i++) {
-    if (zerosLeft > 0) {
-      encodeRunBefore(bw, zerosLeft, runBefore[i]);
-      zerosLeft -= runBefore[i];
-    }
+  for (uint32_t i = 0; i + 1 < totalCoeff && zerosLeft > 0; i++) {
+    uint32_t runBefore = (uint32_t)(position[i] - position[i + 1] - 1);
+    encodeRunBefore(bw, zerosLeft, runBefore);
+    zerosLeft -= runBefore;
   }
+  return (int)totalCoeff;
 }
 
 }  // namespace tinyh264

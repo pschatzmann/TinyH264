@@ -16,6 +16,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <utility>  // std::swap()
 
 /*
  * Header-only. Top-level encoder driving loop - the encoder-side
@@ -87,12 +88,14 @@ class SoftwareEncoder {
    * `height`) must establish a real size before the first encodeFrame()
    * call, or it returns 0. `motionComp` selects the motion compensation
    * implementation (see common/h264_motion.h); like `memRes` it has to
-   * outlive this object.
+   * outlive this object, and so does `motionEst`, the motion estimation
+   * (see encoder/h264_motion_estimation.h).
    */
   SoftwareEncoder(MemoryResource& memRes, int width = 0, int height = 0,
                    int keyframeInterval = 0,
-                   MotionCompensation& motionComp = defaultMotionCompensation())
-      : motionComp_(&motionComp), frame_(memRes), mbInfo_(memRes), yuvY_(memRes), yuvU_(memRes),
+                   MotionCompensation& motionComp = defaultMotionCompensation(),
+                   MotionEstimation& motionEst = defaultMotionEstimation())
+      : motionComp_(&motionComp), motionEst_(&motionEst), frame_(memRes), mbInfo_(memRes), yuvY_(memRes), yuvU_(memRes),
         yuvV_(memRes), refFrame_(memRes) {
     setSize(width, height);
     setKeyframeInterval(keyframeInterval);
@@ -316,14 +319,13 @@ class SoftwareEncoder {
   void setQp(int qp) { defaultQp_ = qp; }
 
   /**
-   * Overrides the +/-pixel window motionSearch16x16() (see
+   * Overrides the +/-pixel window motionSearch() (see
    * h264_macroblock_encode_inter.h) searches for each P-macroblock's
    * motion vector - defaults to 8 (this project's original, still-
    * default search window). Search cost is O(range^2)
-   * ((2*range+1)^2 candidate positions, each a 256-pixel SAD - see
-   * the Optimizations wiki page's "Encoding" chapter for measured
-   * numbers, e.g. ~730ms/P-frame at the default range=8 on real ESP32/
-   * RP2040 hardware at QCIF): a smaller range trades this away
+   * ((2*range+1)^2 candidate positions, although most of them are ruled
+   * out without comparing all pixels - see the Optimizations wiki page's
+   * "Encoding" chapter for measured numbers): a smaller range trades this away
    * proportionally faster, at the cost of not finding motion vectors
    * larger than `range` pixels/frame - real motion beyond that still
    * gets encoded correctly, just via a larger residual instead of a
@@ -347,10 +349,10 @@ class SoftwareEncoder {
   /**
    * Selects which algorithm motion-estimates each P-macroblock's motion
    * vector - `MotionSearchAlgorithm::Exhaustive` (the default, unchanged
-   * since this project's first P-frame milestone) is motionSearch16x16()
+   * since this project's first P-frame milestone) is exhaustiveSearch()
    * (h264_macroblock_encode_inter.h): a full `(2*range+1)^2`-candidate
    * search, guaranteed to find the true best-SAD match within the window.
-   * `MotionSearchAlgorithm::Fast` is motionSearch16x16Fast(): a classic
+   * `MotionSearchAlgorithm::Fast` is diamondSearch(): a classic
    * Diamond Search that checks far fewer candidates (~15-30 on typical
    * content vs. 289 at the default range=8) but is a *local* search - it
    * can settle on a locally-good match that isn't the true global-best
@@ -448,7 +450,7 @@ class SoftwareEncoder {
    * for measuring this encoder's own quality (e.g. PSNR against the
    * source) without needing a separate decode pass.
    */
-  const Frame& frame() const { return frame_; }
+  const Frame& frame() const { return haveReference_ ? refFrame_ : frame_; }
 
   /**
    * Reserves this encoder's picture buffers (frame_ and refFrame_, each
@@ -624,6 +626,7 @@ class SoftwareEncoder {
     MbEncodeContext ctx;
     ctx.frame = &frame_;
     ctx.motionComp = motionComp_;
+    ctx.motionEst = motionEst_;
     ctx.mbInfo = &mbInfo_;
     ctx.chromaQpIndexOffset = 0;  // matches writePpsRbsp()'s fixed choice
     ctx.sliceId = 0;
@@ -636,31 +639,26 @@ class SoftwareEncoder {
     int qpRunning = qp;
     for (int mbY = 0; mbY < mbHeight; mbY++) {
       for (int mbX = 0; mbX < mbWidth; mbX++) {
-        mbInfo_.beginMb(mbX, mbY, ctx.sliceId);
-        ctx.mbX = mbX;
-        ctx.mbY = mbY;
+        ctx.beginMb(mbX, mbY);
 
         /*
          * I_16x16-vs-I_4x4 mode decision (see shouldUseIntra4x4()'s own
-         * comment for the heuristic): chooseIntra16x16Mode() is called
-         * here purely to get a real SAD figure to compare against - it
-         * also writes its winning prediction into frame_, which is
-         * harmless whichever way the decision goes (encodeMacroblockIntra16x16()
-         * redoes the same, deterministic call internally if I_16x16 wins,
-         * cheaply; encodeMacroblockIntra4x4()'s own per-block prediction
-         * calls overwrite this trial prediction naturally as they run if
-         * I_4x4 wins - no explicit rollback needed either way).
+         * comment for the heuristic). chooseIntra16x16Mode() leaves the best
+         * prediction in frame_, which encodeMacroblockIntra16x16() uses;
+         * encodeMacroblockIntra4x4() overwrites it.
          */
         bool leftAvail = mbInfo_.leftAvailable(mbX, mbY, ctx.sliceId);
         bool topAvail = mbInfo_.topAvailable(mbX, mbY, ctx.sliceId);
         bool topLeftAvail = mbInfo_.topLeftAvailable(mbX, mbY, ctx.sliceId);
-        chooseIntra16x16Mode(ctx, leftAvail, topAvail, topLeftAvail);
-        int i16x16Sad = sadLuma16x16(ctx);
+        int i16x16Sad;
+        int i16x16Mode = chooseIntra16x16Mode(ctx, leftAvail, topAvail,
+                                              topLeftAvail, &i16x16Sad);
 
         if (shouldUseIntra4x4(ctx, i16x16Sad)) {
           qpRunning = encodeMacroblockIntra4x4(sliceW, ctx, qpRunning, qp);
         } else {
-          qpRunning = encodeMacroblockIntra16x16(sliceW, ctx, qpRunning, qp);
+          qpRunning = encodeMacroblockIntra16x16(sliceW, ctx, qpRunning, qp,
+                                                  /*mbTypeOffset=*/0, i16x16Mode);
         }
         if (sliceW.error()) {
           H264LOG.error("encodeIFrame: slice scratch buffer overflowed at mb(%d,%d)",
@@ -698,17 +696,14 @@ class SoftwareEncoder {
     pps.chromaQpIndexOffset = 0;
     deblockPicture(frame_, mbInfo_, pps);
 
-    // Out of memory (the very first refFrame_.copyFrom() call, before any
-    // prior successful call has left it allocated - see h264_decoder.h's
-    // analogous copyFrom() comment): the encoded bitstream in `dst` is
-    // already valid and fully written, but this picture can't be used as
-    // a reference for the next encodePFrame() call - report the same
-    // failure a bad width/height/qp would (return 0), rather than
-    // returning a byte count with no usable reference behind it.
-    if (!refFrame_.copyFrom(frame_)) {
-      H264LOG.error("encodeIFrame: refFrame_.copyFrom() failed - no usable reference for the next encodePFrame()");
+    // The picture becomes the reference for the next one. Out of memory: the
+    // bitstream in `dst` is valid, but report the same failure a bad
+    // width/height/qp would, as the next P-frame couldn't be encoded.
+    if (!refFrame_.ensureAllocated()) {
+      H264LOG.error("encodeIFrame: refFrame_ allocation failed - no usable reference for the next encodePFrame()");
       return 0;
     }
+    std::swap(frame_, refFrame_);
     haveReference_ = true;
     frameNum_ = 1;  // next call's frame_num - this IDR itself used 0
 
@@ -763,6 +758,7 @@ class SoftwareEncoder {
     MbEncodeContext ctx;
     ctx.frame = &frame_;
     ctx.motionComp = motionComp_;
+    ctx.motionEst = motionEst_;
     ctx.mbInfo = &mbInfo_;
     ctx.chromaQpIndexOffset = 0;
     ctx.sliceId = 0;
@@ -777,16 +773,11 @@ class SoftwareEncoder {
     int pendingSkipRun = 0;
     for (int mbAddr = 0; mbAddr < totalMbs; mbAddr++) {
       int mbX = mbAddr % mbWidth, mbY = mbAddr / mbWidth;
-      mbInfo_.beginMb(mbX, mbY, ctx.sliceId);
-      ctx.mbX = mbX;
-      ctx.mbY = mbY;
+      ctx.beginMb(mbX, mbY);
 
       int16_t bestMv[2];
-      int interSad = motionSearchAlgorithm_ == MotionSearchAlgorithm::Fast
-                          ? motionSearch16x16Fast(ctx, refFrame_, bestMv,
-                                                   motionSearchRange_)
-                          : motionSearch16x16(ctx, refFrame_, bestMv,
-                                               motionSearchRange_);
+      int interSad = motionSearch(ctx, refFrame_, bestMv, motionSearchRange_,
+                                  motionSearchAlgorithm_);
       int16_t skipMvVal[2];
       skipMv(ctx, skipMvVal);
 
@@ -841,29 +832,32 @@ class SoftwareEncoder {
        * Not skip: decide between an Intra-macroblock fallback (clause
        * 7.3.5's mb_type >= 5) and P_L0_16x16 - see
        * shouldUseIntraInPSlice()'s own comment (h264_macroblock_encode_inter.h)
-       * for the heuristic. chooseIntra16x16Mode() is a real trial (same
-       * "harmless either way" reasoning as encodeIFrame()'s own I_16x16-
-       * vs-I_4x4 decision above) - but note it only overwrites ctx.frame's
-       * *luma* plane (see its own comment), which matters below: if this
-       * macroblock reuses the computeInterResidual() trial above, only
-       * luma (not chroma) needs restoring afterward.
+       * for the heuristic. It never chooses Intra if the inter prediction
+       * is already good, whatever the intra SAD is, so that isn't calculated
+       * then. chooseIntra16x16Mode() overwrites ctx.frame's *luma* plane, see
+       * below.
        */
-      bool leftAvail = mbInfo_.leftAvailable(mbX, mbY, ctx.sliceId);
-      bool topAvail = mbInfo_.topAvailable(mbX, mbY, ctx.sliceId);
-      bool topLeftAvail = mbInfo_.topLeftAvailable(mbX, mbY, ctx.sliceId);
-      chooseIntra16x16Mode(ctx, leftAvail, topAvail, topLeftAvail);
-      int intraSad = sadLuma16x16(ctx);
+      int intraSad = 0, intraMode = 0;
+      bool useIntra = false;
+      const bool triedIntra = shouldUseIntraInPSlice(0, interSad);
+      if (triedIntra) {
+        intraMode = chooseIntra16x16Mode(
+            ctx, mbInfo_.leftAvailable(mbX, mbY, ctx.sliceId),
+            mbInfo_.topAvailable(mbX, mbY, ctx.sliceId),
+            mbInfo_.topLeftAvailable(mbX, mbY, ctx.sliceId), &intraSad);
+        useIntra = shouldUseIntraInPSlice(intraSad, interSad);
+      }
 
       sliceW.ue((uint32_t)pendingSkipRun);
       pendingSkipRun = 0;
 
-      if (shouldUseIntraInPSlice(intraSad, interSad)) {
+      if (useIntra) {
         if (shouldUseIntra4x4(ctx, intraSad)) {
           qpRunning = encodeMacroblockIntra4x4(sliceW, ctx, qpRunning, qp,
                                                 /*mbTypeOffset=*/5);
         } else {
           qpRunning = encodeMacroblockIntra16x16(sliceW, ctx, qpRunning, qp,
-                                                  /*mbTypeOffset=*/5);
+                                                  /*mbTypeOffset=*/5, intraMode);
         }
       } else if (mvEqSkip) {
         /*
@@ -871,21 +865,28 @@ class SoftwareEncoder {
          * skipMvVal's) residual and found it non-zero - reuse it instead
          * of paying for the full transform/quantize pass a second time
          * (see finishInterMacroblock()'s own comment). chooseIntra16x16Mode()
-         * just clobbered ctx.frame's luma plane with its own trial
+         * may have clobbered ctx.frame's luma plane with its own trial
          * prediction though (chroma untouched - see the comment above),
          * so luma needs re-establishing before finishInterMacroblock()'s
          * reconstruction step runs against it.
          */
-        int px = ctx.mbX * 16, py = ctx.mbY * 16;
-        ctx.motionComp->luma(ctx.frame->yRow(py) + px, ctx.frame->strideY,
-                        refFrame_, px, py, 16, 16, bestMv[0], bestMv[1]);
+        if (triedIntra) {
+          int px = ctx.mbX * 16, py = ctx.mbY * 16;
+          ctx.motionComp->luma(ctx.frame->yRow(py) + px, ctx.frame->strideY,
+                          refFrame_, px, py, 16, 16, bestMv[0], bestMv[1]);
+        }
         qpRunning = finishInterMacroblock(
             sliceW, ctx, trialMb, trialLumaBlocks, trialChromaBlocks,
             trialChromaDcGrid, bestMv[0], bestMv[1], qpRunning, qp);
       } else {
-        qpRunning = encodeMacroblockInter16x16(sliceW, ctx, refFrame_,
-                                                bestMv[0], bestMv[1],
-                                                qpRunning, qp);
+        // Not encodeMacroblockInter16x16(), which needs its own coefficient
+        // arrays on the stack
+        computeInterResidual(ctx, refFrame_, bestMv[0], bestMv[1], qp, trialMb,
+                             trialLumaBlocks, trialChromaBlocks,
+                             trialChromaDcGrid);
+        qpRunning = finishInterMacroblock(
+            sliceW, ctx, trialMb, trialLumaBlocks, trialChromaBlocks,
+            trialChromaDcGrid, bestMv[0], bestMv[1], qpRunning, qp);
       }
       if (sliceW.error()) {
         H264LOG.error("encodePFrame: slice scratch buffer overflowed at mb(%d,%d)",
@@ -920,15 +921,8 @@ class SoftwareEncoder {
     pps.chromaQpIndexOffset = 0;
     deblockPicture(frame_, mbInfo_, pps);
 
-    // refFrame_ is already allocated whenever haveReference_ is true (see
-    // encodeIFrame()'s own copyFrom() call, which already succeeded to
-    // get here) - checked anyway for consistency with copyFrom()'s new
-    // bool contract; same "bitstream already written, but don't trust
-    // this call's output" rationale as encodeIFrame()'s copyFrom() check.
-    if (!refFrame_.copyFrom(frame_)) {
-      H264LOG.error("encodePFrame: refFrame_.copyFrom() failed - no usable reference for the next call");
-      return 0;
-    }
+    // The picture becomes the reference for the next one
+    std::swap(frame_, refFrame_);
     frameNum_ = (frameNum_ + 1) & 0xFF;  // 8 bits (log2_max_frame_num_minus4==4)
 
     updateRateControl(o);
@@ -1277,6 +1271,7 @@ class SoftwareEncoder {
   }
 
   MotionCompensation* motionComp_;  ///< implementation in use, not owned
+  MotionEstimation* motionEst_;     ///< implementation in use, not owned
   Frame frame_;
   MbInfoTable mbInfo_;
   uint8_t sliceScratch_[H264_MAX_NAL_SIZE];

@@ -25,14 +25,18 @@ class BitWriter {
 
   /// u(n): writes the low n bits (0 <= n <= 32) of `val`, MSB first.
   void u(uint32_t val, int n) {
-    for (int i = n - 1; i >= 0; i--) writeBit((val >> i) & 1u);
+    if (n > 24) {  // together with the up to 7 pending bits it must fit 32
+      put(val >> 16, n - 16);
+      n = 16;
+    }
+    put(val, n);
   }
 
   /**
    * u(1) written from a bool - convenience for the many one-bit "_flag"
    * syntax elements.
    */
-  void flag(bool b) { writeBit(b ? 1u : 0u); }
+  void flag(bool b) { put(b ? 1u : 0u, 1); }
 
   /**
    * ue(v): Exp-Golomb unsigned integer, clause 9.1 - codeNum `val` is
@@ -45,7 +49,11 @@ class BitWriter {
     int leadingZeroBits = 0;
     // Find the bit-length of codeNum minus 1 (position of its MSB).
     for (uint32_t t = codeNum; t > 1; t >>= 1) leadingZeroBits++;
-    for (int i = 0; i < leadingZeroBits; i++) writeBit(0);
+    if (leadingZeroBits <= 11) {  // nearly always
+      put(codeNum, 2 * leadingZeroBits + 1);
+      return;
+    }
+    u(0, leadingZeroBits);
     u(codeNum, leadingZeroBits + 1);
   }
 
@@ -71,8 +79,8 @@ class BitWriter {
    * findStopBitIndex() on the decode side can find the end correctly.
    */
   void rbspTrailingBits() {
-    writeBit(1);
-    while (bitPos_ != 0) writeBit(0);
+    put(1, 1);
+    if (bitPos_ != 0) put(0, 8 - bitPos_);
   }
 
   /// Total number of bits written so far.
@@ -92,24 +100,37 @@ class BitWriter {
   bool error() const { return error_; }
 
  private:
-  /// Writes a single bit; sets error_ instead of writing out of bounds.
-  void writeBit(uint32_t bit) {
-    if (bytePos_ >= capacity_) {
-      error_ = true;
-      return;
+  /**
+   * Writes the low n bits (0 <= n <= 24) of `val`; sets error_ instead of
+   * writing out of bounds. An incomplete last byte is written as well, so the
+   * buffer is always up to date.
+   */
+  void put(uint32_t val, int n) {
+    bits_ = (bits_ << n) | (val & (((uint32_t)1 << n) - 1));
+    int pending = bitPos_ + n;
+    while (pending >= 8) {
+      pending -= 8;
+      if (bytePos_ >= capacity_) {
+        error_ = true;
+        return;
+      }
+      data_[bytePos_++] = (uint8_t)(bits_ >> pending);
     }
-    if (bitPos_ == 0) data_[bytePos_] = 0;
-    data_[bytePos_] |= (uint8_t)((bit & 1u) << (7 - bitPos_));
-    if (++bitPos_ == 8) {
-      bitPos_ = 0;
-      bytePos_++;
+    bitPos_ = pending;
+    if (pending != 0) {
+      if (bytePos_ >= capacity_) {
+        error_ = true;
+        return;
+      }
+      data_[bytePos_] = (uint8_t)(bits_ << (8 - pending));
     }
   }
 
   uint8_t* data_;
   size_t capacity_;
   size_t bytePos_ = 0;
-  int bitPos_ = 0;
+  int bitPos_ = 0;     ///< bits used in the byte at bytePos_
+  uint32_t bits_ = 0;  ///< the most recent bits, the last one is the lowest
   bool error_ = false;
 };
 

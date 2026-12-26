@@ -107,9 +107,7 @@ size_t encodeAlwaysI16x16(const uint8_t* srcY, int srcStrideY,
   int qpRunning = qp;
   for (int mbY = 0; mbY < mbHeight; mbY++) {
     for (int mbX = 0; mbX < mbWidth; mbX++) {
-      mbInfo.beginMb(mbX, mbY, ctx.sliceId);
-      ctx.mbX = mbX;
-      ctx.mbY = mbY;
+      ctx.beginMb(mbX, mbY);
       qpRunning = encodeMacroblockIntra16x16(sliceW, ctx, qpRunning, qp);
       if (sliceW.error()) return 0;
     }

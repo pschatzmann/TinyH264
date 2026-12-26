@@ -1,6 +1,7 @@
 #pragma once
 #include "common/h264_tables.h"
 #include "common/h264_transform.h"
+#include "h264_config.h"
 
 #include <stdint.h>
 
@@ -111,6 +112,28 @@ inline int32_t roundDivPositive(int32_t num, int32_t denom) {
 }
 
 /**
+ * The values quantizeBlock4x4() needs for a QP, for each of the 3 position
+ * classes of dequant4x4().
+ */
+struct BlockQuantizer {
+  int32_t step[3];      ///< divisor
+  int32_t smallest[3];  ///< smaller coefficients become 0
+  int32_t smallestSad;  ///< all 16 become 0 if the block's SAD is smaller
+
+  explicit BlockQuantizer(int qp) {
+    for (int cls = 0; cls < 3; cls++) {
+      step[cls] = (int32_t)kNormAdjust4x4[qp % 6][cls] << (qp / 6);
+      // (value * 4 + step / 2) / step >= 1
+      smallest[cls] = (step[cls] - step[cls] / 2 + 3) / 4;
+    }
+    // forwardDct4x4() multiplies each sample by at most 1, 2 or 4
+    smallestSad = smallest[0];
+    if ((smallest[1] + 1) / 2 < smallestSad) smallestSad = (smallest[1] + 1) / 2;
+    if ((smallest[2] + 3) / 4 < smallestSad) smallestSad = (smallest[2] + 3) / 4;
+  }
+};
+
+/**
  * Quantizes one forward-transformed (forwardDct4x4()) 4x4 block in
  * place, raster order - paired with dequant4x4() (h264_transform.h) as
  * its round-trip inverse. dequant4x4() computes d ~= c * normAdjust[m][cls]
@@ -129,19 +152,48 @@ inline int32_t roundDivPositive(int32_t num, int32_t denom) {
  * mirrors mb_type/coded_block_pattern's "does this block need coding"
  * question the macroblock layer needs.
  */
-inline bool quantizeBlock4x4(int32_t* c, int qp, bool skipDC) {
-  int m = qp % 6;
-  int shift = qp / 6;
+inline bool quantizeBlock4x4(int32_t* c, const BlockQuantizer& q, bool skipDC) {
+  static const uint8_t kClass[16] = {0, 1, 0, 1, 1, 2, 1, 2,
+                                     0, 1, 0, 1, 1, 2, 1, 2};
   bool nonzero = false;
-  for (int idx = 0; idx < 16; idx++) {
-    if (skipDC && idx == 0) continue;
-    int row = idx >> 2, col = idx & 3;
-    int cls = (row & 1) + (col & 1);
-    int32_t denom = (int32_t)kNormAdjust4x4[m][cls] << shift;
-    c[idx] = roundDivPositive(c[idx] * 4, denom);
-    if (c[idx] != 0) nonzero = true;
+  for (int idx = skipDC ? 1 : 0; idx < 16; idx++) {
+    int32_t value = c[idx] < 0 ? -c[idx] : c[idx];
+    if (value < q.smallest[kClass[idx]]) {
+      c[idx] = 0;
+    } else {  // not that many, which saves most of the divisions
+      c[idx] = roundDivPositive(c[idx] * 4, q.step[kClass[idx]]);
+      nonzero = true;
+    }
   }
   return nonzero;
+}
+
+/**
+ * subtractBlock4x4(), forwardDct4x4() and quantizeBlock4x4() in one, with a
+ * shortcut for a block which is so similar to its prediction that nothing is
+ * left after quantization. Always sets c[0]: with skipDC it isn't quantized.
+ */
+TINYH264_HOT bool transformAndQuantize(const uint8_t* src, int srcStride,
+                                        const uint8_t* pred, int predStride,
+                                        int32_t* c, const BlockQuantizer& q,
+                                        bool skipDC) {
+  int32_t sum = 0, sad = 0;
+  int32_t* out = c;
+  for (int y = 0; y < 4; y++, src += srcStride, pred += predStride, out += 4) {
+    for (int x = 0; x < 4; x++) {
+      int32_t d = (int32_t)src[x] - pred[x];
+      out[x] = d;
+      sum += d;
+      sad += d < 0 ? -d : d;
+    }
+  }
+  if (sad < q.smallestSad) {
+    for (int i = 0; i < 16; i++) c[i] = 0;
+    if (skipDC) c[0] = sum;
+    return false;
+  }
+  forwardDct4x4(c);
+  return quantizeBlock4x4(c, q, skipDC);
 }
 
 /**

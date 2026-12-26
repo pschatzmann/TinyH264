@@ -8,6 +8,7 @@
 #include "encoder/h264_bitwriter.h"
 #include "encoder/h264_cavlc_encode.h"
 #include "encoder/h264_forward_transform.h"
+#include "encoder/h264_motion_estimation_default.h"
 
 #include <stdint.h>
 #include <stdlib.h>  // abs()
@@ -56,6 +57,7 @@ namespace tinyh264 {
 struct MbEncodeContext {
   Frame* frame;
   MotionCompensation* motionComp = &defaultMotionCompensation();
+  MotionEstimation* motionEst = &defaultMotionEstimation();
   MbInfoTable* mbInfo;
   int chromaQpIndexOffset;
   int sliceId;
@@ -66,6 +68,33 @@ struct MbEncodeContext {
   const uint8_t* srcU;
   const uint8_t* srcV;
   int srcStrideC;
+
+  /**
+   * The source of the current macroblock, copied by beginMb(): this gives it
+   * the alignment SIMD needs, and it is used many times while the source
+   * picture may be in slow memory.
+   */
+  alignas(16) uint8_t blockY[16 * 16];
+  alignas(16) uint8_t blockU[8 * 8];
+  alignas(16) uint8_t blockV[8 * 8];
+
+  /// Moves on to another macroblock. Call before encoding it.
+  void beginMb(int newMbX, int newMbY) {
+    mbX = newMbX;
+    mbY = newMbY;
+    mbInfo->beginMb(mbX, mbY, sliceId);
+    copyBlock(blockY, srcY, srcStrideY, 16);
+    copyBlock(blockU, srcU, srcStrideC, 8);
+    copyBlock(blockV, srcV, srcStrideC, 8);
+  }
+
+ private:
+  void copyBlock(uint8_t* dst, const uint8_t* plane, int stride, int size) {
+    const uint8_t* src = plane + (size_t)(mbY * size) * stride + mbX * size;
+    for (int y = 0; y < size; y++, dst += size, src += stride) {
+      copyPixels(dst, src, size);
+    }
+  }
 };
 
 /**
@@ -73,15 +102,10 @@ struct MbEncodeContext {
  * written into `ctx.frame` at this macroblock's position and the source
  * picture at the same position - the mode-decision cost function.
  */
-inline int sadLuma16x16(const MbEncodeContext& ctx) {
-  int px = ctx.mbX * 16, py = ctx.mbY * 16;
-  int sad = 0;
-  for (int y = 0; y < 16; y++) {
-    const uint8_t* rec = ctx.frame->yRow(py + y) + px;
-    const uint8_t* src = ctx.srcY + (size_t)(py + y) * ctx.srcStrideY + px;
-    for (int x = 0; x < 16; x++) sad += abs((int)rec[x] - (int)src[x]);
-  }
-  return sad;
+inline int sadLuma16x16(const MbEncodeContext& ctx, int limit = 0x7FFFFFFF) {
+  return ctx.motionEst->sad16x16(ctx.blockY,
+                                 ctx.frame->yRow(ctx.mbY * 16) + ctx.mbX * 16,
+                                 ctx.frame->strideY, limit);
 }
 
 /**
@@ -126,32 +150,29 @@ inline int blockVarianceSad4x4(const uint8_t* src, int stride) {
  * choose I_4x4, and does it measurably help on detailed content" check
  * this was verified against).
  */
-inline bool shouldUseIntra4x4(const MbEncodeContext& ctx,
+TINYH264_WARM bool shouldUseIntra4x4(const MbEncodeContext& ctx,
                                int i16x16Sad) {
-  int px0 = ctx.mbX * 16, py0 = ctx.mbY * 16;
-  int totalVarSad = 0;
-  for (int by = 0; by < 4; by++) {
+  const int kI4x4Bias = 24;
+  int totalVarSad = kI4x4Bias;
+  for (int by = 0; by < 4 && totalVarSad < i16x16Sad; by++) {
     for (int bx = 0; bx < 4; bx++) {
-      totalVarSad += blockVarianceSad4x4(
-          ctx.srcY + (size_t)(py0 + by * 4) * ctx.srcStrideY + px0 + bx * 4,
-          ctx.srcStrideY);
+      totalVarSad += blockVarianceSad4x4(ctx.blockY + by * 64 + bx * 4, 16);
     }
   }
-  const int kI4x4Bias = 24;
-  return totalVarSad + kI4x4Bias < i16x16Sad;
+  return totalVarSad < i16x16Sad;
 }
 
 /**
- * Sum of absolute differences between an 8x8 chroma plane region already
- * written into `plane` and the corresponding source plane region.
+ * Sum of absolute differences between the 8x8 chroma samples at `rec` and the
+ * macroblock's source (MbEncodeContext::blockU or blockV).
  */
-inline int sadChroma8x8(const uint8_t* plane, int stride, int px, int py,
-                         const uint8_t* src, int srcStride) {
+inline int sadChroma8x8(const uint8_t* rec, int stride, const uint8_t* block) {
   int sad = 0;
-  for (int y = 0; y < 8; y++) {
-    const uint8_t* rec = plane + (size_t)(py + y) * stride + px;
-    const uint8_t* s = src + (size_t)(py + y) * srcStride + px;
-    for (int x = 0; x < 8; x++) sad += abs((int)rec[x] - (int)s[x]);
+  for (int y = 0; y < 8; y++, rec += stride, block += 8) {
+    for (int x = 0; x < 8; x++) {
+      int d = (int)rec[x] - block[x];
+      sad += d < 0 ? -d : d;
+    }
   }
   return sad;
 }
@@ -167,10 +188,11 @@ inline int sadChroma8x8(const uint8_t* plane, int stride, int px, int py,
  * macroblock's own 16x16 target region, and only writes within it - see
  * that function's own body - so re-predicting with the winning mode
  * after trying every candidate is safe and needs no scratch buffer).
+ * Its SAD is stored in `outSad`.
  */
-inline int chooseIntra16x16Mode(MbEncodeContext& ctx,
-                                 bool leftAvail, bool topAvail,
-                                 bool topLeftAvail) {
+TINYH264_WARM int chooseIntra16x16Mode(MbEncodeContext& ctx,
+                                       bool leftAvail, bool topAvail,
+                                       bool topLeftAvail, int* outSad) {
   int candidates[4];
   int nCand = 0;
   candidates[nCand++] = kI16Dc;
@@ -178,18 +200,21 @@ inline int chooseIntra16x16Mode(MbEncodeContext& ctx,
   if (leftAvail) candidates[nCand++] = kI16Horizontal;
   if (topAvail && leftAvail) candidates[nCand++] = kI16Plane;
 
-  int bestMode = kI16Dc, bestSad = -1;
+  int bestMode = kI16Dc, bestSad = 0x7FFFFFFF;
   for (int i = 0; i < nCand; i++) {
     predictIntra16x16(*ctx.frame, ctx.mbX, ctx.mbY, candidates[i], leftAvail,
                        topAvail, topLeftAvail);
-    int sad = sadLuma16x16(ctx);
-    if (bestSad < 0 || sad < bestSad) {
+    int sad = sadLuma16x16(ctx, bestSad);
+    if (sad < bestSad) {
       bestSad = sad;
       bestMode = candidates[i];
     }
   }
-  predictIntra16x16(*ctx.frame, ctx.mbX, ctx.mbY, bestMode, leftAvail,
-                     topAvail, topLeftAvail);
+  if (bestMode != candidates[nCand - 1]) {
+    predictIntra16x16(*ctx.frame, ctx.mbX, ctx.mbY, bestMode, leftAvail,
+                       topAvail, topLeftAvail);
+  }
+  *outSad = bestSad;
   return bestMode;
 }
 
@@ -201,7 +226,7 @@ inline int chooseIntra16x16Mode(MbEncodeContext& ctx,
  * predicted" approach as chooseIntra16x16Mode() above, run once per
  * plane.
  */
-inline int chooseChromaMode(MbEncodeContext& ctx, bool leftAvail,
+TINYH264_WARM int chooseChromaMode(MbEncodeContext& ctx, bool leftAvail,
                              bool topAvail, bool topLeftAvail) {
   int candidates[4];
   int nCand = 0;
@@ -211,26 +236,65 @@ inline int chooseChromaMode(MbEncodeContext& ctx, bool leftAvail,
   if (topAvail && leftAvail) candidates[nCand++] = kChromaPlane;
 
   int px = ctx.mbX * 8, py = ctx.mbY * 8;
-  int bestMode = kChromaDc, bestSad = -1;
+  const int stride = ctx.frame->strideC;
+  auto predict = [&](int mode) {
+    predictIntraChromaPlane(ctx.frame->u(), stride, px, py, mode, leftAvail,
+                             topAvail, topLeftAvail);
+    predictIntraChromaPlane(ctx.frame->v(), stride, px, py, mode, leftAvail,
+                             topAvail, topLeftAvail);
+  };
+  int bestMode = kChromaDc, bestSad = 0x7FFFFFFF;
   for (int i = 0; i < nCand; i++) {
-    predictIntraChromaPlane(ctx.frame->u(), ctx.frame->strideC, px, py,
-                             candidates[i], leftAvail, topAvail, topLeftAvail);
-    predictIntraChromaPlane(ctx.frame->v(), ctx.frame->strideC, px, py,
-                             candidates[i], leftAvail, topAvail, topLeftAvail);
-    int sad = sadChroma8x8(ctx.frame->u(), ctx.frame->strideC, px, py,
-                            ctx.srcU, ctx.srcStrideC) +
-              sadChroma8x8(ctx.frame->v(), ctx.frame->strideC, px, py,
-                            ctx.srcV, ctx.srcStrideC);
-    if (bestSad < 0 || sad < bestSad) {
+    predict(candidates[i]);
+    int sad = sadChroma8x8(ctx.frame->uRow(py) + px, stride, ctx.blockU) +
+              sadChroma8x8(ctx.frame->vRow(py) + px, stride, ctx.blockV);
+    if (sad < bestSad) {
       bestSad = sad;
       bestMode = candidates[i];
     }
   }
-  predictIntraChromaPlane(ctx.frame->u(), ctx.frame->strideC, px, py,
-                           bestMode, leftAvail, topAvail, topLeftAvail);
-  predictIntraChromaPlane(ctx.frame->v(), ctx.frame->strideC, px, py,
-                           bestMode, leftAvail, topAvail, topLeftAvail);
+  if (bestMode != candidates[nCand - 1]) predict(bestMode);
   return bestMode;
+}
+
+/**
+ * Transform and quantization of both chroma planes; their prediction is in
+ * ctx.frame already. Sets mb.cbpChroma, and fills `chromaBlocks` and
+ * `chromaDcGrid`, which are consumed later by writeChromaResidual().
+ */
+TINYH264_WARM void quantizeChroma(MbEncodeContext& ctx, MacroblockInfo& mb,
+                                  int targetQp, int32_t chromaBlocks[2][4][16],
+                                  int32_t chromaDcGrid[2][4]) {
+  const int cQp = chromaQp(targetQp, ctx.chromaQpIndexOffset);
+  const BlockQuantizer quantizer(cQp);
+  const int stride = ctx.frame->strideC;
+  bool acNonzero = false, dcNonzero = false;
+  for (int plane = 0; plane < 2; plane++) {
+    const uint8_t* src = plane == 0 ? ctx.blockU : ctx.blockV;
+    const uint8_t* rec = (plane == 0 ? ctx.frame->uRow(ctx.mbY * 8)
+                                     : ctx.frame->vRow(ctx.mbY * 8)) +
+                         ctx.mbX * 8;
+    int32_t* dc = chromaDcGrid[plane];
+    for (int idx = 0; idx < 4; idx++) {
+      int x = (idx & 1) * 4, y = (idx >> 1) * 4;
+      int32_t* block = chromaBlocks[plane][idx];
+      if (transformAndQuantize(src + y * 8 + x, 8, rec + y * stride + x, stride,
+                               block, quantizer, true)) {
+        acNonzero = true;
+      }
+      dc[idx] = block[0];
+    }
+    if ((dc[0] | dc[1] | dc[2] | dc[3]) != 0) {
+      hadamard2x2(dc);
+      if (quantizeChromaDC2x2(dc, cQp)) dcNonzero = true;
+    }
+  }
+  /*
+   * clause 9.2.1's cbpChroma convention: 0 = no chroma residual at all,
+   * 1 = DC only, 2 = DC+AC (matches decodeMacroblockIntraWithType()'s
+   * `mb.cbpChroma >= 1` / `>= 2` gates exactly).
+   */
+  mb.cbpChroma = acNonzero ? 2 : (dcNonzero ? 1 : 0);
 }
 
 /**
@@ -251,39 +315,7 @@ inline int quantizeChromaIntra(MbEncodeContext& ctx,
   int chromaMode = chooseChromaMode(ctx, leftAvail, topAvail, topLeftAvail);
   mb.chromaPredMode = (uint8_t)chromaMode;
 
-  int cQp = chromaQp(targetQp, ctx.chromaQpIndexOffset);
-  int pcx = ctx.mbX * 8, pcy = ctx.mbY * 8;
-  bool chromaAcNonzero = false;
-  bool chromaDcNonzero = false;
-  for (int plane = 0; plane < 2; plane++) {
-    const uint8_t* srcPlane = plane == 0 ? ctx.srcU : ctx.srcV;
-    uint8_t* recPlane = plane == 0 ? ctx.frame->u() : ctx.frame->v();
-    for (int cy = 0; cy < 2; cy++) {
-      for (int cx = 0; cx < 2; cx++) {
-        int idx = cy * 2 + cx;
-        subtractBlock4x4(
-            srcPlane + (size_t)(pcy + cy * 4) * ctx.srcStrideC + pcx + cx * 4,
-            ctx.srcStrideC,
-            recPlane + (size_t)(pcy + cy * 4) * ctx.frame->strideC + pcx +
-                cx * 4,
-            ctx.frame->strideC, chromaBlocks[plane][idx]);
-        forwardDct4x4(chromaBlocks[plane][idx]);
-        chromaDcGrid[plane][idx] = chromaBlocks[plane][idx][0];
-      }
-    }
-    hadamard2x2(chromaDcGrid[plane]);
-    if (quantizeChromaDC2x2(chromaDcGrid[plane], cQp)) chromaDcNonzero = true;
-    for (int idx = 0; idx < 4; idx++) {
-      if (quantizeBlock4x4(chromaBlocks[plane][idx], cQp, true))
-        chromaAcNonzero = true;
-    }
-  }
-  /*
-   * clause 9.2.1's cbpChroma convention: 0 = no chroma residual at all,
-   * 1 = DC only, 2 = DC+AC (matches decodeMacroblockIntraWithType()'s
-   * `mb.cbpChroma >= 1` / `>= 2` gates exactly).
-   */
-  mb.cbpChroma = chromaAcNonzero ? 2 : (chromaDcNonzero ? 1 : 0);
+  quantizeChroma(ctx, mb, targetQp, chromaBlocks, chromaDcGrid);
   return chromaMode;
 }
 
@@ -293,71 +325,48 @@ inline int quantizeChromaIntra(MbEncodeContext& ctx,
  * decodeMacroblockIntraWithType()'s own field order). Shared the same
  * way as quantizeChromaIntra() above.
  */
-inline void writeChromaResidual(BitWriter& bw, MbEncodeContext& ctx,
-                                 MacroblockInfo& mb, int targetQp,
-                                 int32_t chromaBlocks[2][4][16],
-                                 int32_t chromaDcGrid[2][4]) {
+TINYH264_WARM void writeChromaResidual(BitWriter& bw, MbEncodeContext& ctx,
+                                       MacroblockInfo& mb, int targetQp,
+                                       int32_t chromaBlocks[2][4][16],
+                                       int32_t chromaDcGrid[2][4]) {
+  if (mb.cbpChroma == 0) return;  // mb.nnz is 0 already
   int cQp = chromaQp(targetQp, ctx.chromaQpIndexOffset);
-  int pcx = ctx.mbX * 8, pcy = ctx.mbY * 8;
-  int32_t chromaDcRecon[2][4];
+  /*
+   * Chroma DC (2x2) has no zigzag scan (clause 8.5.11): the coefficients are
+   * coded in raster order.
+   */
+  static const uint8_t kNoScan[4] = {0, 1, 2, 3};
   for (int plane = 0; plane < 2; plane++) {
-    if (mb.cbpChroma >= 1) {
-      /*
-       * Chroma DC (2x2) has no zigzag scan (clause 8.5.11) - unlike the
-       * 4x4 luma DC/AC blocks, decodeMacroblockIntraWithType() copies
-       * residualBlockCavlc()'s 4 coefficients straight into raster
-       * position (dst[0..3] = coeff[0..3], no kZigZag4x4 remapping at
-       * all) - matched here exactly. A real, caught-by-this-round-trip-
-       * test bug: kZigZag4x4[0..3] is {0,1,4,8} - index 8 is out of
-       * bounds for this 4-element array, corrupting the encoded chroma
-       * DC block with garbage adjacent stack memory.
-       */
-      encodeResidualBlockCavlc(bw, -1, 4, chromaDcGrid[plane]);
-    }
-    for (int i = 0; i < 4; i++) chromaDcRecon[plane][i] = chromaDcGrid[plane][i];
-    hadamard2x2(chromaDcRecon[plane]);  // see the luma DC comment on
-                                         /*
-                                          * encodeMacroblockIntra16x16() -
-                                          * same missing-inverse-transform
-                                          * bug, same fix, chroma side
-                                          */
-    dequantChromaDC2x2(chromaDcRecon[plane], cQp);
+    encodeResidualBlockCavlc(bw, -1, 4, chromaDcGrid[plane], kNoScan);
   }
 
+  const int stride = ctx.frame->strideC;
   for (int plane = 0; plane < 2; plane++) {
-    uint8_t* recPlane = plane == 0 ? ctx.frame->u() : ctx.frame->v();
-    for (int cy = 0; cy < 2; cy++) {
-      for (int cx = 0; cx < 2; cx++) {
-        int cidx = cy * 2 + cx;
-        int32_t dcVal = chromaDcRecon[plane][cidx];
-        int px = pcx + cx * 4, py = pcy + cy * 4;
-        if (mb.cbpChroma >= 2) {
-          int32_t acScan[15];
-          for (int k = 0; k < 15; k++)
-            acScan[k] = chromaBlocks[plane][cidx][kZigZag4x4[k + 1]];
-          int nA = chromaNeighborNnz(ctx, plane, cx, cy, -1, 0);
-          int nB = chromaNeighborNnz(ctx, plane, cx, cy, 0, -1);
-          int nC = predictNc(nA, nB);
-          encodeResidualBlockCavlc(bw, nC, 15, acScan);
-          uint32_t totalCoeff = 0;
-          for (int k = 0; k < 15; k++) if (acScan[k] != 0) totalCoeff++;
-          mb.nnz[16 + plane * 4 + cidx] = (uint8_t)totalCoeff;
-
-          int32_t block[16];
-          for (int i = 0; i < 16; i++) block[i] = chromaBlocks[plane][cidx][i];
-          dequant4x4(block, cQp, true);
-          block[0] = dcVal;
-          idct4x4(block);
-          addResidual4x4(recPlane + (size_t)py * ctx.frame->strideC + px,
-                          ctx.frame->strideC, block);
-        } else {
-          int32_t block[16] = {0};
-          block[0] = dcVal;
-          idct4x4(block);
-          addResidual4x4(recPlane + (size_t)py * ctx.frame->strideC + px,
-                          ctx.frame->strideC, block);
-          mb.nnz[16 + plane * 4 + cidx] = 0;
-        }
+    uint8_t* rec = (plane == 0 ? ctx.frame->uRow(ctx.mbY * 8)
+                               : ctx.frame->vRow(ctx.mbY * 8)) +
+                   ctx.mbX * 8;
+    int32_t* dc = chromaDcGrid[plane];
+    hadamard2x2(dc);
+    dequantChromaDC2x2(dc, cQp);
+    for (int idx = 0; idx < 4; idx++) {
+      int cx = idx & 1, cy = idx >> 1;
+      uint8_t* dst = rec + cy * 4 * stride + cx * 4;
+      int count = 0;
+      if (mb.cbpChroma >= 2) {
+        int nA = chromaNeighborNnz(ctx, plane, cx, cy, -1, 0);
+        int nB = chromaNeighborNnz(ctx, plane, cx, cy, 0, -1);
+        count = encodeResidualBlockCavlc(bw, predictNc(nA, nB), 15,
+                                         chromaBlocks[plane][idx],
+                                         kZigZag4x4 + 1);
+        mb.nnz[16 + plane * 4 + idx] = (uint8_t)count;
+      }
+      if (count == 0) {
+        addDcResidual4x4(dst, stride, dc[idx]);
+      } else {
+        int32_t* block = chromaBlocks[plane][idx];
+        dequant4x4(block, cQp, true);
+        block[0] = dc[idx];
+        idct4x4Add(dst, stride, block);
       }
     }
   }
@@ -380,12 +389,15 @@ inline void writeChromaResidual(BitWriter& bw, MbEncodeContext& ctx,
  * an Intra macroblock inside a P-slice (mb_type 6..29, clause 7.4.5's
  * "I-slice numbering + 5" convention) - see
  * Encoder::encodePFrame()'s Intra-fallback path
- * (h264_encoder.h) for the P-slice case.
+ * (h264_encoder.h) for the P-slice case. `lumaMode` is the result of
+ * chooseIntra16x16Mode() if the caller just called it, i.e. the prediction is
+ * in ctx.frame; with -1 it is called here.
  */
-inline int encodeMacroblockIntra16x16(BitWriter& bw,
-                                       MbEncodeContext& ctx,
-                                       int qpPrev, int targetQp,
-                                       uint32_t mbTypeOffset = 0) {
+TINYH264_WARM int encodeMacroblockIntra16x16(BitWriter& bw,
+                                             MbEncodeContext& ctx,
+                                             int qpPrev, int targetQp,
+                                             uint32_t mbTypeOffset = 0,
+                                             int lumaMode = -1) {
   MacroblockInfo& mb = ctx.mbInfo->at(ctx.mbX, ctx.mbY);
   mb = MacroblockInfo();
   mb.type = kMbIntra16x16;
@@ -395,29 +407,30 @@ inline int encodeMacroblockIntra16x16(BitWriter& bw,
   bool topLeftAvail =
       ctx.mbInfo->topLeftAvailable(ctx.mbX, ctx.mbY, ctx.sliceId);
 
-  int lumaMode = chooseIntra16x16Mode(ctx, leftAvail, topAvail, topLeftAvail);
+  if (lumaMode < 0) {
+    int sad;
+    lumaMode = chooseIntra16x16Mode(ctx, leftAvail, topAvail, topLeftAvail, &sad);
+  }
   mb.intra16x16PredMode = (uint8_t)lumaMode;
 
   // --- Luma transform/quantize (prediction already sits in ctx.frame) --
-  int px0 = ctx.mbX * 16, py0 = ctx.mbY * 16;
-  int32_t lumaBlocks[16][16];  // forwardDct4x4() output, then AC-quantized
+  const BlockQuantizer quantizer(targetQp);
+  const int stride = ctx.frame->strideY;
+  uint8_t* rec = ctx.frame->yRow(ctx.mbY * 16) + ctx.mbX * 16;
+  int32_t lumaBlocks[16][16];  // quantized, except for the DC
   int32_t dcGrid[16];          // raster block-grid order (by*4+bx)
+  bool anyAcNonzero = false;
   for (int blk = 0; blk < 16; blk++) {
     int bx = kBlk4x4X[blk], by = kBlk4x4Y[blk];
-    subtractBlock4x4(
-        ctx.srcY + (size_t)(py0 + by * 4) * ctx.srcStrideY + (px0 + bx * 4),
-        ctx.srcStrideY, ctx.frame->yRow(py0 + by * 4) + px0 + bx * 4,
-        ctx.frame->strideY, lumaBlocks[blk]);
-    forwardDct4x4(lumaBlocks[blk]);
+    if (transformAndQuantize(ctx.blockY + by * 64 + bx * 4, 16,
+                             rec + by * 4 * stride + bx * 4, stride,
+                             lumaBlocks[blk], quantizer, true)) {
+      anyAcNonzero = true;
+    }
     dcGrid[by * 4 + bx] = lumaBlocks[blk][0];
   }
   hadamard4x4(dcGrid);
   quantizeLumaDC4x4(dcGrid, targetQp);
-
-  bool anyAcNonzero = false;
-  for (int blk = 0; blk < 16; blk++) {
-    if (quantizeBlock4x4(lumaBlocks[blk], targetQp, true)) anyAcNonzero = true;
-  }
   mb.cbpLuma = anyAcNonzero ? 15 : 0;
 
   // --- Chroma mode + transform/quantize --------------------------------
@@ -438,12 +451,10 @@ inline int encodeMacroblockIntra16x16(BitWriter& bw,
   mb.qpY = (int8_t)targetQp;
 
   // --- Luma residual: DC block always coded, per-block AC gated on cbpLuma
-  int32_t dcScan[16];
-  for (int k = 0; k < 16; k++) dcScan[k] = dcGrid[kZigZag4x4[k]];
   int bxA = lumaNeighborNnz(ctx, 0, 0, -1, 0);
   int bxB = lumaNeighborNnz(ctx, 0, 0, 0, -1);
   int nCdc = predictNc(bxA, bxB);
-  encodeResidualBlockCavlc(bw, nCdc, 16, dcScan);
+  encodeResidualBlockCavlc(bw, nCdc, 16, dcGrid, kZigZag4x4);
 
   /*
    * Re-run the (already-verified) inverse-Hadamard-then-dequant path so
@@ -463,41 +474,29 @@ inline int encodeMacroblockIntra16x16(BitWriter& bw,
    * quantized-but-not-yet-inverse-transformed DC block looks like for
    * any content - inverse-transforms to a uniform value everywhere, but
    * skipping that step left every other position's *quantized level*,
-   * not a proper per-block spatial DC value, sitting at dcRecon[i]).
+   * not a proper per-block spatial DC value, there).
    */
-  int32_t dcRecon[16];
-  for (int i = 0; i < 16; i++) dcRecon[i] = dcGrid[i];
-  hadamard4x4(dcRecon);
-  dequantLumaDC4x4(dcRecon, targetQp);
+  hadamard4x4(dcGrid);
+  dequantLumaDC4x4(dcGrid, targetQp);
 
   for (int blk = 0; blk < 16; blk++) {
     int bx = kBlk4x4X[blk], by = kBlk4x4Y[blk];
-    int32_t dc = dcRecon[by * 4 + bx];
+    int32_t dc = dcGrid[by * 4 + bx];
+    uint8_t* dst = rec + by * 4 * stride + bx * 4;
+    int count = 0;
     if (mb.cbpLuma != 0) {
-      int32_t acScan[15];
-      for (int k = 0; k < 15; k++) acScan[k] = lumaBlocks[blk][kZigZag4x4[k + 1]];
       int nA = lumaNeighborNnz(ctx, bx, by, -1, 0);
       int nB = lumaNeighborNnz(ctx, bx, by, 0, -1);
-      int nC = predictNc(nA, nB);
-      encodeResidualBlockCavlc(bw, nC, 15, acScan);
-      uint32_t totalCoeff = 0;
-      for (int k = 0; k < 15; k++) if (acScan[k] != 0) totalCoeff++;
-      mb.nnz[blk] = (uint8_t)totalCoeff;
-
-      int32_t block[16];
-      for (int i = 0; i < 16; i++) block[i] = lumaBlocks[blk][i];
-      dequant4x4(block, targetQp, true);
-      block[0] = dc;
-      idct4x4(block);
-      int px = px0 + bx * 4, py = py0 + by * 4;
-      addResidual4x4(ctx.frame->yRow(py) + px, ctx.frame->strideY, block);
+      count = encodeResidualBlockCavlc(bw, predictNc(nA, nB), 15,
+                                       lumaBlocks[blk], kZigZag4x4 + 1);
+      mb.nnz[blk] = (uint8_t)count;
+    }
+    if (count == 0) {
+      addDcResidual4x4(dst, stride, dc);
     } else {
-      int32_t block[16] = {0};
-      block[0] = dc;
-      idct4x4(block);
-      int px = px0 + bx * 4, py = py0 + by * 4;
-      addResidual4x4(ctx.frame->yRow(py) + px, ctx.frame->strideY, block);
-      mb.nnz[blk] = 0;
+      dequant4x4(lumaBlocks[blk], targetQp, true);
+      lumaBlocks[blk][0] = dc;
+      idct4x4Add(dst, stride, lumaBlocks[blk]);
     }
   }
 
@@ -546,45 +545,93 @@ inline uint32_t cbpCodeForIntra4x4(int cbpLuma, int cbpChroma) {
  * predictIntra4x4Mode(), common/h264_mb_info.h) gets a small cost bias
  * - cheaper to signal (1 flag bit vs. flag+3 bits) - a modest, real
  * rate-awareness consistent with this encoder's SAD-not-full-RDO
- * design center. Leaves the winning mode's prediction actually written
- * into `ctx.frame` (same "safe to just re-predict the winner, no
- * scratch buffer needed" reasoning as chooseIntra16x16Mode()).
+ * design center. `block` is the source (stride 16). The winning prediction is
+ * written to `dst`, the block's position in the reconstructed picture.
  */
-inline int chooseIntra4x4Mode(MbEncodeContext& ctx,
-                               const Neighbors4x4& n, int px, int py,
-                               int predictedMode) {
-  int candidates[9];
-  int nCand = 0;
-  candidates[nCand++] = kI4Dc;
-  if (n.haveTop) candidates[nCand++] = kI4Vertical;
-  if (n.haveLeft) candidates[nCand++] = kI4Horizontal;
-  if (n.haveTop) candidates[nCand++] = kI4DiagDownLeft;
-  if (n.haveTop && n.haveLeft && n.haveTopLeft)
-    candidates[nCand++] = kI4DiagDownRight;
-  if (n.haveTop && n.haveLeft && n.haveTopLeft)
-    candidates[nCand++] = kI4VerticalRight;
-  if (n.haveTop && n.haveLeft && n.haveTopLeft)
-    candidates[nCand++] = kI4HorizontalDown;
-  if (n.haveTop) candidates[nCand++] = kI4VerticalLeft;
-  if (n.haveLeft) candidates[nCand++] = kI4HorizontalUp;
+TINYH264_HOT int chooseIntra4x4Mode(MotionEstimation& motionEst,
+                                     uint8_t* dst, int stride,
+                                     const Neighbors4x4& n,
+                                     const uint8_t* block, int predictedMode) {
+  static const uint8_t kOrder[9] = {
+      kI4Dc,          kI4Vertical,       kI4Horizontal,
+      kI4DiagDownLeft, kI4DiagDownRight, kI4VerticalRight,
+      kI4HorizontalDown, kI4VerticalLeft, kI4HorizontalUp};
+  unsigned usable = 1u << kI4Dc;
+  if (n.haveTop) {
+    usable |= 1u << kI4Vertical | 1u << kI4DiagDownLeft | 1u << kI4VerticalLeft;
+  }
+  if (n.haveLeft) usable |= 1u << kI4Horizontal | 1u << kI4HorizontalUp;
+  if (n.haveTop && n.haveLeft && n.haveTopLeft) {
+    usable |= 1u << kI4DiagDownRight | 1u << kI4VerticalRight |
+              1u << kI4HorizontalDown;
+  }
 
-  int bestMode = kI4Dc, bestCost = -1;
-  for (int i = 0; i < nCand; i++) {
-    predictIntra4x4(*ctx.frame, px, py, candidates[i], n);
-    int sad = 0;
-    for (int y = 0; y < 4; y++) {
-      const uint8_t* rec = ctx.frame->yRow(py + y) + px;
-      const uint8_t* src = ctx.srcY + (size_t)(py + y) * ctx.srcStrideY + px;
-      for (int x = 0; x < 4; x++) sad += abs((int)rec[x] - (int)src[x]);
-    }
-    int cost = sad + (candidates[i] == predictedMode ? 0 : 2);
-    if (bestCost < 0 || cost < bestCost) {
+  typedef uint32_t __attribute__((may_alias)) Word;
+  alignas(16) uint8_t source[16];  // without gaps between the lines
+  for (int y = 0; y < 4; y++) {
+    reinterpret_cast<Word*>(source)[y] =
+        *reinterpret_cast<const Word*>(block + y * 16);
+  }
+
+  Intra4x4Predictor predictor(n);
+  alignas(16) uint8_t pred[2][16];
+  int current = 0;  // the other one contains the best prediction so far
+  int bestMode = kI4Dc, bestCost = 0x7FFFFFFF;
+  for (int i = 0; i < 9; i++) {
+    const int mode = kOrder[i];
+    if ((usable >> mode & 1) == 0) continue;
+    predictor.predict(mode, pred[current]);
+    int cost = mode == predictedMode ? 0 : 2;
+    cost += motionEst.sad4x4(source, pred[current], bestCost - cost);
+    if (cost < bestCost) {
       bestCost = cost;
-      bestMode = candidates[i];
+      bestMode = mode;
+      current ^= 1;
     }
   }
-  predictIntra4x4(*ctx.frame, px, py, bestMode, n);
+  const Word* best = reinterpret_cast<const Word*>(pred[current ^ 1]);
+  for (int y = 0; y < 4; y++) *reinterpret_cast<Word*>(dst + y * stride) = best[y];
   return bestMode;
+}
+
+/**
+ * Adds a quantized 4x4 block to the prediction at `dst`. The coefficients are
+ * left as they are, because they still have to be written.
+ */
+TINYH264_HOT void reconstructLuma4x4(uint8_t* dst, int stride,
+                                      const int32_t* quantized, int qp) {
+  int32_t block[16];
+  int32_t ac = 0;
+  block[0] = quantized[0];
+  for (int i = 1; i < 16; i++) ac |= block[i] = quantized[i];
+  if (ac == 0) {  // only the DC: the same change for all pixels
+    addDcResidual4x4(dst, stride,
+                     block[0] * kNormAdjust4x4[qp % 6][0] * (1 << (qp / 6)));
+    return;
+  }
+  dequant4x4(block, qp, false);
+  idct4x4Add(dst, stride, block);
+}
+
+/**
+ * Writes the luma coefficients of an Intra_4x4 or Inter macroblock (not
+ * I_16x16) for the quadrants which have a bit set in mb.cbpLuma, and sets
+ * mb.nnz, the context for later blocks.
+ */
+TINYH264_WARM void writeLumaResidual(BitWriter& bw, const MbEncodeContext& ctx,
+                                     MacroblockInfo& mb,
+                                     const int32_t lumaBlocks[16][16]) {
+  for (int blk = 0; blk < 16; blk++) {
+    if ((mb.cbpLuma >> (blk / 4) & 1) == 0) {
+      mb.nnz[blk] = 0;
+      continue;
+    }
+    int bx = kBlk4x4X[blk], by = kBlk4x4Y[blk];
+    int nA = lumaNeighborNnz(ctx, bx, by, -1, 0);
+    int nB = lumaNeighborNnz(ctx, bx, by, 0, -1);
+    mb.nnz[blk] = (uint8_t)encodeResidualBlockCavlc(
+        bw, predictNc(nA, nB), 16, lumaBlocks[blk], kZigZag4x4);
+  }
 }
 
 /**
@@ -612,7 +659,7 @@ inline int chooseIntra4x4Mode(MbEncodeContext& ctx,
  * encodeMacroblockIntra16x16()'s matching parameter and
  * Encoder::encodePFrame()'s Intra-fallback path (h264_encoder.h).
  */
-inline int encodeMacroblockIntra4x4(BitWriter& bw,
+TINYH264_WARM int encodeMacroblockIntra4x4(BitWriter& bw,
                                      MbEncodeContext& ctx,
                                      int qpPrev, int targetQp,
                                      uint32_t mbTypeOffset = 0) {
@@ -628,8 +675,10 @@ inline int encodeMacroblockIntra4x4(BitWriter& bw,
       ctx.mbInfo->topRightAvailable(ctx.mbX, ctx.mbY, ctx.sliceId);
 
   int px0 = ctx.mbX * 16, py0 = ctx.mbY * 16;
-  int32_t lumaBlocks[16][16];  // forwardDct4x4() output, then fully quantized
-  bool blockNonzero[16];
+  const BlockQuantizer quantizer(targetQp);
+  const int stride = ctx.frame->strideY;
+  int32_t lumaBlocks[16][16];  // fully quantized
+  int cbpLuma = 0;
 
   // --- Phase 1: predict + quantize + reconstruct, block by block -------
   for (int blk = 0; blk < 16; blk++) {
@@ -639,25 +688,19 @@ inline int encodeMacroblockIntra4x4(BitWriter& bw,
     Neighbors4x4 n = gatherNeighbors4x4(*ctx.frame, px, py, blk, leftAvail,
                                          topAvail, topLeftAvail, topRightAvail);
     int predicted = predictIntra4x4Mode(ctx, bx, by, leftAvail, topAvail);
-    int mode = chooseIntra4x4Mode(ctx, n, px, py, predicted);  // writes
-                                                                // prediction
-    mb.intra4x4PredMode[blk] = (uint8_t)mode;
+    const uint8_t* src = ctx.blockY + by * 64 + bx * 4;
+    uint8_t* dst = ctx.frame->yRow(py) + px;
+    mb.intra4x4PredMode[blk] =
+        (uint8_t)chooseIntra4x4Mode(*ctx.motionEst, dst, stride, n, src,
+                                    predicted);
 
-    subtractBlock4x4(ctx.srcY + (size_t)py * ctx.srcStrideY + px,
-                      ctx.srcStrideY, ctx.frame->yRow(py) + px,
-                      ctx.frame->strideY, lumaBlocks[blk]);
-    forwardDct4x4(lumaBlocks[blk]);
     // skipDC=false: unlike I_16x16, I_NxN has no separate Hadamard DC
-    // transform (clause 8.5.6 only applies to Intra16x16) - the full
-    // 16-coefficient block is quantized together, matching
-    // decodeLumaBlockFull()'s dequant4x4(block, qp, /*skipDC=*/false).
-    blockNonzero[blk] = quantizeBlock4x4(lumaBlocks[blk], targetQp, false);
-
-    int32_t block[16];
-    for (int i = 0; i < 16; i++) block[i] = lumaBlocks[blk][i];
-    dequant4x4(block, targetQp, false);
-    idct4x4(block);
-    addResidual4x4(ctx.frame->yRow(py) + px, ctx.frame->strideY, block);
+    // transform (clause 8.5.6 only applies to Intra16x16)
+    if (transformAndQuantize(src, 16, dst, stride, lumaBlocks[blk], quantizer,
+                             false)) {
+      cbpLuma |= 1 << (blk / 4);
+      reconstructLuma4x4(dst, stride, lumaBlocks[blk], targetQp);
+    }
   }
 
   /*
@@ -666,10 +709,6 @@ inline int encodeMacroblockIntra4x4(BitWriter& bw,
    * blocks 0-3/4-7/8-11/12-15 into quadrants 0-3 (blk/4), matching
    * decodeMacroblockIntraWithType()'s `int quadrant = blk / 4;` exactly.
    */
-  int cbpLuma = 0;
-  for (int blk = 0; blk < 16; blk++) {
-    if (blockNonzero[blk]) cbpLuma |= (1 << (blk / 4));
-  }
   mb.cbpLuma = (uint8_t)cbpLuma;
 
   // --- Chroma mode + transform/quantize (same as I_16x16's) ------------
@@ -722,28 +761,7 @@ inline int encodeMacroblockIntra4x4(BitWriter& bw,
   if (hasResidual) bw.se(targetQp - qpPrev);
   mb.qpY = (int8_t)qpUsed;
 
-  /*
-   * --- Luma residual: per-block, gated on this block's quadrant's cbpLuma
-   * bit (all 16 blocks' quantized coefficients were already computed in
-   * phase 1 - this just writes them and records nnz for future nC context).
-   */
-  for (int blk = 0; blk < 16; blk++) {
-    if (mb.cbpLuma & (1 << (blk / 4))) {
-      int bx = kBlk4x4X[blk], by = kBlk4x4Y[blk];
-      int32_t scan[16];
-      for (int k = 0; k < 16; k++) scan[k] = lumaBlocks[blk][kZigZag4x4[k]];
-      int nA = lumaNeighborNnz(ctx, bx, by, -1, 0);
-      int nB = lumaNeighborNnz(ctx, bx, by, 0, -1);
-      int nC = predictNc(nA, nB);
-      encodeResidualBlockCavlc(bw, nC, 16, scan);
-      uint32_t totalCoeff = 0;
-      for (int k = 0; k < 16; k++) if (scan[k] != 0) totalCoeff++;
-      mb.nnz[blk] = (uint8_t)totalCoeff;
-    } else {
-      mb.nnz[blk] = 0;
-    }
-  }
-
+  writeLumaResidual(bw, ctx, mb, lumaBlocks);
   writeChromaResidual(bw, ctx, mb, targetQp, chromaBlocks, chromaDcGrid);
 
   return qpUsed;

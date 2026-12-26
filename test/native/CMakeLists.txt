@@ -34,6 +34,7 @@ set(TINYH264_TESTS
     test_logger_wiring
     test_max_dimension
     test_motion_comp
+    test_motion_estimation
     test_motion_search_fast
     test_motion_search_range
     test_nal

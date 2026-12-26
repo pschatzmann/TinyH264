@@ -63,7 +63,7 @@ static void printFreeHeap(const char* label) {
 #if defined(ARDUINO_ARCH_ESP32)
   Serial.print(ESP.getFreeHeap());
   Serial.println(" bytes");
-#elif defined(ARDUINO_ARCH_RP2040)
+#elif defined(ARDUINO_ARCH_RP2040) && !defined(ARDUINO_ARCH_MBED)
   Serial.print(rp2040.getFreeHeap());
   Serial.println(" bytes");
 #else

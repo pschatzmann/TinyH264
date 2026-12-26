@@ -30,8 +30,8 @@ Decoding typical video clips, on one core:
 
 See the [decoder comparison](https://github.com/pschatzmann/TinyH264/wiki/Decoder-Comparison) for the details.
 
-Encoding is much slower: at QCIF the software reaches 5.6 fps on an ESP32-S3 and
-47 fps on an STM32H750, the hardware of the ESP32-P4 1037 fps. See
+Encoding is slower: at QCIF the software reaches 33 fps on an ESP32-S3 and
+71 fps on an ESP32-P4, the hardware of the ESP32-P4 about 1000 fps. See
 [Encoding](https://github.com/pschatzmann/TinyH264/wiki/Encoding#performance).
 
 ## Installation

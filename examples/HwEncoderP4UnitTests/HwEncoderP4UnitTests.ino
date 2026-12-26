@@ -205,8 +205,9 @@ static void testDmaChannelResetInIsolation() {
 
 static void testOpenCloseLifecycle() {
   Serial.println("-- HwEncoderP4::open()/close() lifecycle --");
-  AllocatorMemoryResource<StdAllocator<uint8_t>> mr;
-  HwEncoderP4 hw(mr);
+  // Static, because it is too large for the stack
+  static AllocatorMemoryResource<StdAllocator<uint8_t>> mr;
+  static HwEncoderP4 hw(mr);
   check("isOpen() == false before open()", !hw.isOpen());
   bool opened = hw.open(176, 144, /*qp=*/26, /*gop=*/0);
   check("open(176, 144, 26, 0)", opened);
@@ -223,6 +224,31 @@ static void testOpenCloseLifecycle() {
   // just "doesn't crash".
   check("open() again after close()", hw.open(176, 144, 26, 0));
   hw.close();
+
+  // The length of the headers depends on the size and the QP, and the hardware
+  // continues them at an 8-byte boundary: this has to work for all lengths.
+  Serial.println("-- encode() with different sizes and QPs --");
+  static uint8_t image[176 * 144 * 3 / 2];
+  static uint8_t bitstream[60000];
+  for (size_t i = 0; i < sizeof(image); i++) image[i] = (uint8_t)(i * i >> 9);
+  int count = 0, failed = 0;
+  for (int width = 80; width <= 176; width += 16) {
+    for (int height = 80; height <= 144; height += 32) {
+      for (int qp = 0; qp <= 51; qp += 3) {
+        bool ok = hw.open(width, height, qp, 0);
+        for (int i = 0; i < 2 && ok; i++) {  // an I and a P picture
+          ok = hw.encode(image, width, image + width * height,
+                         image + width * height * 5 / 4, width / 2, bitstream,
+                         sizeof(bitstream)) > 0;
+        }
+        count++;
+        if (!ok) failed++;
+      }
+    }
+  }
+  hw.close();
+  Serial.printf("%d combinations, %d failed\n", count, failed);
+  check("encode() with all sizes and QPs", failed == 0);
 }
 
 void setup() {
@@ -260,7 +286,7 @@ void setup() {
   delay(2000);
   Serial.println(
       "HwEncoderP4 not available on this build (needs a real ESP-IDF "
-      "esp32p4 build, chip revision < 3.0) - nothing to test.");
+      "esp32p4 build) - nothing to test.");
 }
 void loop() {}
 

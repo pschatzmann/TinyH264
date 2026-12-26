@@ -135,157 +135,134 @@ inline Neighbors4x4 gatherNeighbors4x4(const Frame& f, int px, int py,
 }
 
 /**
- * Predicts and writes one 4x4 luma block at pixel position (px,py) using
- * the given mode (clause 8.3.1.2's nine Intra_4x4 modes) and neighbor
- * samples, writing directly into the Frame (the caller adds the residual
- * on top afterward). `n.haveTop`/`haveLeft` are assumed true for any mode
- * other than kI4Dc that needs them - the mb_type/pred_mode signaling
- * itself guarantees a non-DC mode is only ever coded when its required
- * neighbors are available (clause 8.3.1.1), so only kI4Dc needs the
- * explicit availability branches.
+ * Calculates the prediction of one 4x4 luma block for any of the nine
+ * Intra_4x4 modes (clause 8.3.1.2). The diagonal modes only use averages of 2
+ * or 3 samples in a row along the edge from the bottom left to the top right,
+ * so these are calculated once for all of them; the encoder tries every mode.
+ * The caller must not ask for a mode whose neighbors are not available, only
+ * kI4Dc handles that (the syntax guarantees it for the decoder, clause
+ * 8.3.1.1).
+ */
+class Intra4x4Predictor {
+ public:
+  explicit Intra4x4Predictor(const Neighbors4x4& n) : n_(n) {}
+
+  /// Writes the prediction to pred[y * 4 + x].
+  inline __attribute__((always_inline)) void predict(int mode, uint8_t* pred) {
+    if (mode >= kI4DiagDownLeft && !haveAverages_) calculateAverages();
+    const uint8_t* a2 = average2_;
+    const uint8_t* a3 = average3_;
+    switch (mode) {
+      case kI4Vertical:
+        for (int y = 0; y < 4; y++) setRow(pred, y, n_.top);
+        break;
+      case kI4Horizontal:
+        for (int y = 0; y < 4; y++) fillRow(pred, y, n_.left[y]);
+        break;
+      case kI4Dc: {
+        const uint8_t dc = dcValue();
+        for (int y = 0; y < 4; y++) fillRow(pred, y, dc);
+        break;
+      }
+      case kI4DiagDownLeft:
+        for (int y = 0; y < 4; y++) setRow(pred, y, a3 + 5 + y);
+        break;
+      case kI4DiagDownRight:
+        for (int y = 0; y < 4; y++) setRow(pred, y, a3 + 3 - y);
+        break;
+      case kI4VerticalRight:
+        setRow(pred, 0, a2 + 4);
+        setRow(pred, 1, a3 + 3);
+        setRow(pred, 2, a2 + 3);
+        setRow(pred, 3, a3 + 2);
+        pred[8] = a3[2];
+        pred[12] = a3[1];
+        break;
+      case kI4HorizontalDown:
+        for (int y = 0; y < 4; y++) {
+          pred[y * 4] = a2[3 - y];
+          pred[y * 4 + 1] = a3[3 - y];
+          pred[y * 4 + 2] = a2[4 - y];
+          pred[y * 4 + 3] = a3[4 - y];
+        }
+        pred[2] = a3[4];
+        pred[3] = a3[5];
+        break;
+      case kI4VerticalLeft:
+        setRow(pred, 0, a2 + 5);
+        setRow(pred, 1, a3 + 5);
+        setRow(pred, 2, a2 + 6);
+        setRow(pred, 3, a3 + 6);
+        break;
+      case kI4HorizontalUp: {
+        const uint8_t last = n_.left[3];
+        pred[0] = a2[2];
+        pred[1] = a3[1];
+        pred[2] = pred[4] = a2[1];
+        pred[3] = pred[5] = a3[0];
+        pred[6] = pred[8] = a2[0];
+        pred[7] = pred[9] = (uint8_t)((n_.left[2] + 3 * last + 2) >> 2);
+        pred[10] = pred[11] = last;
+        fillRow(pred, 3, last);
+        break;
+      }
+    }
+  }
+
+ private:
+  static inline __attribute__((always_inline)) void setRow(
+      uint8_t* pred, int y, const uint8_t* src) {
+    for (int x = 0; x < 4; x++) pred[y * 4 + x] = src[x];
+  }
+  static inline __attribute__((always_inline)) void fillRow(uint8_t* pred,
+                                                            int y, uint8_t v) {
+    for (int x = 0; x < 4; x++) pred[y * 4 + x] = v;
+  }
+
+  uint8_t dcValue() const {
+    int top = n_.top[0] + n_.top[1] + n_.top[2] + n_.top[3];
+    int left = n_.left[0] + n_.left[1] + n_.left[2] + n_.left[3];
+    if (n_.haveTop && n_.haveLeft) return (uint8_t)((top + left + 4) >> 3);
+    if (n_.haveTop) return (uint8_t)((top + 2) >> 2);
+    if (n_.haveLeft) return (uint8_t)((left + 2) >> 2);
+    return 128;
+  }
+
+  void calculateAverages() {
+    // left[3..0], top left, top[0..3], top right[0..3], and the last repeated
+    uint8_t edge[14];
+    for (int i = 0; i < 4; i++) {
+      edge[i] = n_.left[3 - i];
+      edge[5 + i] = n_.top[i];
+      edge[9 + i] = n_.topRight[i];
+    }
+    edge[4] = n_.topLeft;
+    edge[13] = n_.topRight[3];
+    for (int i = 0; i < 12; i++) {
+      average2_[i] = (uint8_t)((edge[i] + edge[i + 1] + 1) >> 1);
+      average3_[i] =
+          (uint8_t)((edge[i] + 2 * edge[i + 1] + edge[i + 2] + 2) >> 2);
+    }
+    haveAverages_ = true;
+  }
+
+  const Neighbors4x4& n_;
+  bool haveAverages_ = false;
+  uint8_t average2_[12] = {};  ///< of the edge samples i and i + 1
+  uint8_t average3_[12] = {};  ///< of i, i + 1 (twice) and i + 2
+};
+
+/**
+ * Predicts and writes one 4x4 luma block at pixel position (px,py), see
+ * Intra4x4Predictor. The caller adds the residual on top afterward.
  */
 TINYH264_WARM void predictIntra4x4(Frame& f, int px, int py, int mode,
                              const Neighbors4x4& n) {
-  uint8_t pred[16];  // raster, [y*4+x]
-  auto topAt = [&](int i) -> int { return i < 0 ? n.topLeft : n.top[i]; };
-  auto leftAt = [&](int i) -> int { return i < 0 ? n.topLeft : n.left[i]; };
-  // Extended top row t[0..7] = top[0..3] followed by topRight[0..3].
-  uint8_t t[8] = {n.top[0],      n.top[1],      n.top[2],      n.top[3],
-                  n.topRight[0], n.topRight[1], n.topRight[2], n.topRight[3]};
-
-  switch (mode) {
-    case kI4Vertical:
-      for (int y = 0; y < 4; y++)
-        for (int x = 0; x < 4; x++) pred[y * 4 + x] = n.top[x];
-      break;
-    case kI4Horizontal:
-      for (int y = 0; y < 4; y++)
-        for (int x = 0; x < 4; x++) pred[y * 4 + x] = n.left[y];
-      break;
-    case kI4Dc: {
-      int dc;
-      if (n.haveTop && n.haveLeft) {
-        int s = n.top[0] + n.top[1] + n.top[2] + n.top[3] + n.left[0] +
-                n.left[1] + n.left[2] + n.left[3];
-        dc = (s + 4) >> 3;
-      } else if (n.haveTop) {
-        int s = n.top[0] + n.top[1] + n.top[2] + n.top[3];
-        dc = (s + 2) >> 2;
-      } else if (n.haveLeft) {
-        int s = n.left[0] + n.left[1] + n.left[2] + n.left[3];
-        dc = (s + 2) >> 2;
-      } else {
-        dc = 128;
-      }
-      for (int i = 0; i < 16; i++) pred[i] = (uint8_t)dc;
-      break;
-    }
-    case kI4DiagDownLeft:
-      for (int y = 0; y < 4; y++) {
-        for (int x = 0; x < 4; x++) {
-          int v;
-          if (x == 3 && y == 3) {
-            v = (t[6] + 3 * t[7] + 2) >> 2;
-          } else {
-            int i = x + y;
-            v = (t[i] + 2 * t[i + 1] + t[i + 2] + 2) >> 2;
-          }
-          pred[y * 4 + x] = (uint8_t)v;
-        }
-      }
-      break;
-    case kI4DiagDownRight:
-      for (int y = 0; y < 4; y++) {
-        for (int x = 0; x < 4; x++) {
-          int v;
-          if (x > y) {
-            int i = x - y;
-            v = (topAt(i - 2) + 2 * topAt(i - 1) + topAt(i) + 2) >> 2;
-          } else if (x < y) {
-            int i = y - x;
-            v = (leftAt(i - 2) + 2 * leftAt(i - 1) + leftAt(i) + 2) >> 2;
-          } else {
-            v = (n.top[0] + 2 * n.topLeft + n.left[0] + 2) >> 2;
-          }
-          pred[y * 4 + x] = (uint8_t)v;
-        }
-      }
-      break;
-    case kI4VerticalRight:
-      for (int y = 0; y < 4; y++) {
-        for (int x = 0; x < 4; x++) {
-          int zVR = 2 * x - y;
-          int v;
-          if (zVR >= 0 && (zVR & 1) == 0) {
-            int i = x - (y >> 1) - 1;
-            v = (topAt(i) + topAt(i + 1) + 1) >> 1;
-          } else if (zVR >= 1) {
-            int i = x - (y >> 1) - 2;
-            v = (topAt(i) + 2 * topAt(i + 1) + topAt(i + 2) + 2) >> 2;
-          } else if (zVR == -1) {
-            v = (n.left[0] + 2 * n.topLeft + n.top[0] + 2) >> 2;
-          } else {
-            v = (leftAt(y - 1) + 2 * leftAt(y - 2) + leftAt(y - 3) + 2) >> 2;
-          }
-          pred[y * 4 + x] = (uint8_t)v;
-        }
-      }
-      break;
-    case kI4HorizontalDown:
-      for (int y = 0; y < 4; y++) {
-        for (int x = 0; x < 4; x++) {
-          int zHD = 2 * y - x;
-          int v;
-          if (zHD >= 0 && (zHD & 1) == 0) {
-            int i = y - (x >> 1) - 1;
-            v = (leftAt(i) + leftAt(i + 1) + 1) >> 1;
-          } else if (zHD >= 1) {
-            int i = y - (x >> 1) - 2;
-            v = (leftAt(i) + 2 * leftAt(i + 1) + leftAt(i + 2) + 2) >> 2;
-          } else if (zHD == -1) {
-            v = (n.left[0] + 2 * n.topLeft + n.top[0] + 2) >> 2;
-          } else {
-            v = (topAt(x - 1) + 2 * topAt(x - 2) + topAt(x - 3) + 2) >> 2;
-          }
-          pred[y * 4 + x] = (uint8_t)v;
-        }
-      }
-      break;
-    case kI4VerticalLeft:
-      for (int y = 0; y < 4; y++) {
-        for (int x = 0; x < 4; x++) {
-          int i = x + (y >> 1);
-          int v = (y & 1) == 0 ? (t[i] + t[i + 1] + 1) >> 1
-                                : (t[i] + 2 * t[i + 1] + t[i + 2] + 2) >> 2;
-          pred[y * 4 + x] = (uint8_t)v;
-        }
-      }
-      break;
-    case kI4HorizontalUp:
-      for (int y = 0; y < 4; y++) {
-        for (int x = 0; x < 4; x++) {
-          int zHU = x + 2 * y;
-          int v;
-          if (zHU <= 4 && (zHU & 1) == 0) {
-            int i = y + (x >> 1);
-            v = (n.left[i] + n.left[i + 1] + 1) >> 1;
-          } else if (zHU <= 4) {
-            int i = y + (x >> 1);
-            v = (n.left[i] + 2 * n.left[i + 1] + n.left[i + 2] + 2) >> 2;
-          } else if (zHU == 5) {
-            v = (n.left[2] + 3 * n.left[3] + 2) >> 2;
-          } else {
-            v = n.left[3];
-          }
-          pred[y * 4 + x] = (uint8_t)v;
-        }
-      }
-      break;
-  }
-
+  uint8_t pred[16];
+  Intra4x4Predictor(n).predict(mode, pred);
   for (int y = 0; y < 4; y++) {
-    uint8_t* row = f.yRow(py + y);
-    for (int x = 0; x < 4; x++) row[px + x] = pred[y * 4 + x];
+    uint8_t* row = f.yRow(py + y) + px;
+    for (int x = 0; x < 4; x++) row[x] = pred[y * 4 + x];
   }
 }
 
@@ -295,24 +272,19 @@ TINYH264_WARM void predictIntra4x4(Frame& f, int px, int py, int mode,
  */
 
 /**
- * Computes the Plane-mode value at (x,y) within a size x size block
- * (clause 8.3.3.4 for 16x16 luma, 8.3.4.4 for 8x8 chroma - same formula,
- * different rounding constants selected by `size`), given full-length
- * top[]/left[] arrays (size entries each) and topLeft. Shared by
- * predictIntra16x16() and predictIntraChromaPlane() (the two block sizes
- * that support Plane mode; 4x4 luma does not).
+ * Writes the Plane mode prediction of a size x size block (clause 8.3.3.4 for
+ * 16x16 luma, 8.3.4.4 for 8x8 chroma - same formula, different rounding
+ * constants), given top[]/left[] with `size` entries each, and topLeft.
  */
-inline int planePredict(int x, int y, int size, const uint8_t* top,
+inline void predictPlane(uint8_t* dst, int stride, int size, const uint8_t* top,
                          const uint8_t* left, uint8_t topLeft) {
-  int half = size / 2;
-  auto topAt = [&](int i) -> int { return i < 0 ? topLeft : top[i]; };
-  auto leftAt = [&](int i) -> int { return i < 0 ? topLeft : left[i]; };
-  int H = 0, V = 0;
-  for (int i = 0; i < half; i++) {
-    H += (i + 1) * (topAt(half + i) - topAt(half - 2 - i));
-    V += (i + 1) * (leftAt(half + i) - leftAt(half - 2 - i));
+  const int half = size / 2;
+  int H = half * (top[size - 1] - topLeft);
+  int V = half * (left[size - 1] - topLeft);
+  for (int i = 0; i < half - 1; i++) {
+    H += (i + 1) * (top[half + i] - top[half - 2 - i]);
+    V += (i + 1) * (left[half + i] - left[half - 2 - i]);
   }
-  int a = 16 * (top[size - 1] + left[size - 1]);
   int b, c;
   if (size == 16) {
     b = (5 * H + 32) >> 6;
@@ -321,10 +293,42 @@ inline int planePredict(int x, int y, int size, const uint8_t* top,
     b = (17 * H + 16) >> 5;
     c = (17 * V + 16) >> 5;
   }
-  int v = (a + b * (x - (half - 1)) + c * (y - (half - 1)) + 16) >> 5;
-  if (v < 0) v = 0;
-  if (v > 255) v = 255;
-  return v;
+  int rowStart = 16 * (top[size - 1] + left[size - 1]) - (half - 1) * (b + c) + 16;
+  for (int y = 0; y < size; y++, dst += stride, rowStart += c) {
+    int v = rowStart;
+    for (int x = 0; x < size; x++, v += b) {
+      int pixel = v >> 5;
+      if ((pixel & ~255) != 0) pixel = pixel < 0 ? 0 : 255;
+      dst[x] = (uint8_t)pixel;
+    }
+  }
+}
+
+/// Sum of `count` samples.
+inline int sumOfSamples(const uint8_t* p, int count) {
+  int sum = 0;
+  for (int i = 0; i < count; i++) sum += p[i];
+  return sum;
+}
+
+/// Fills a w x h block, w a multiple of 4, dst and stride aligned to 4.
+inline void fillBlock(uint8_t* dst, int stride, int w, int h, int value) {
+  typedef uint32_t __attribute__((may_alias)) Word;
+  const uint32_t word = (uint32_t)value * 0x01010101u;
+  for (int y = 0; y < h; y++, dst += stride) {
+    for (int x = 0; x < w; x += 4) *reinterpret_cast<Word*>(dst + x) = word;
+  }
+}
+
+/// Copies the row of w samples above a block into each of its h rows. Same
+/// requirements as fillBlock().
+inline void copyRowAbove(uint8_t* dst, int stride, int w, int h) {
+  typedef uint32_t __attribute__((may_alias)) Word;
+  for (int x = 0; x < w; x += 4) {
+    const uint32_t word = *reinterpret_cast<const Word*>(dst + x - stride);
+    uint8_t* out = dst + x;
+    for (int y = 0; y < h; y++, out += stride) *reinterpret_cast<Word*>(out) = word;
+  }
 }
 
 // --- 16x16 luma prediction ------------------------------------------------
@@ -340,48 +344,35 @@ inline int planePredict(int x, int y, int size, const uint8_t* top,
 TINYH264_WARM void predictIntra16x16(Frame& f, int mbX, int mbY, int mode,
                                bool leftAvail, bool topAvail,
                                bool topLeftAvail) {
-  int px = mbX * 16, py = mbY * 16;
-  uint8_t top[16], left[16];
-  uint8_t topLeft = topLeftAvail ? f.yRow(py - 1)[px - 1] : 0;
-  if (topAvail) memcpy(top, f.yRow(py - 1) + px, 16);
+  const int stride = f.strideY;
+  uint8_t* dst = f.yRow(mbY * 16) + mbX * 16;
+  const uint8_t* top = dst - stride;
+  uint8_t left[16] = {0};
   if (leftAvail)
-    for (int i = 0; i < 16; i++) left[i] = f.yRow(py + i)[px - 1];
+    for (int i = 0; i < 16; i++) left[i] = dst[i * stride - 1];
 
-  for (int y = 0; y < 16; y++) {
-    uint8_t* row = f.yRow(py + y);
-    for (int x = 0; x < 16; x++) {
-      int v;
-      switch (mode) {
-        case kI16Vertical:
-          v = top[x];
-          break;
-        case kI16Horizontal:
-          v = left[y];
-          break;
-        case kI16Plane:
-          v = planePredict(x, y, 16, top, left, topLeft);
-          break;
-        case kI16Dc:
-        default: {
-          if (topAvail && leftAvail) {
-            int s = 0;
-            for (int i = 0; i < 16; i++) s += top[i] + left[i];
-            v = (s + 16) >> 5;
-          } else if (topAvail) {
-            int s = 0;
-            for (int i = 0; i < 16; i++) s += top[i];
-            v = (s + 8) >> 4;
-          } else if (leftAvail) {
-            int s = 0;
-            for (int i = 0; i < 16; i++) s += left[i];
-            v = (s + 8) >> 4;
-          } else {
-            v = 128;
-          }
-          break;
-        }
+  switch (mode) {
+    case kI16Vertical:
+      copyRowAbove(dst, stride, 16, 16);
+      break;
+    case kI16Horizontal:
+      for (int y = 0; y < 16; y++) fillBlock(dst + y * stride, stride, 16, 1, left[y]);
+      break;
+    case kI16Plane:
+      predictPlane(dst, stride, 16, top, left, topLeftAvail ? top[-1] : 0);
+      break;
+    case kI16Dc:
+    default: {
+      int dc = 128;
+      if (topAvail && leftAvail) {
+        dc = (sumOfSamples(top, 16) + sumOfSamples(left, 16) + 16) >> 5;
+      } else if (topAvail) {
+        dc = (sumOfSamples(top, 16) + 8) >> 4;
+      } else if (leftAvail) {
+        dc = (sumOfSamples(left, 16) + 8) >> 4;
       }
-      row[px + x] = (uint8_t)v;
+      fillBlock(dst, stride, 16, 16, dc);
+      break;
     }
   }
 }
@@ -404,82 +395,52 @@ TINYH264_WARM void predictIntra16x16(Frame& f, int mbX, int mbY, int mode,
 TINYH264_WARM void predictIntraChromaPlane(uint8_t* plane, int stride, int px,
                                      int py, int mode, bool leftAvail,
                                      bool topAvail, bool topLeftAvail) {
-  uint8_t top[8], left[8];
-  uint8_t topLeft =
-      topLeftAvail ? plane[(py - 1) * stride + (px - 1)] : 0;
-  if (topAvail) memcpy(top, plane + (py - 1) * stride + px, 8);
+  uint8_t* dst = plane + py * stride + px;
+  const uint8_t* top = dst - stride;
+  uint8_t left[8] = {0};
   if (leftAvail)
-    for (int i = 0; i < 8; i++) left[i] = plane[(py + i) * stride + px - 1];
+    for (int i = 0; i < 8; i++) left[i] = dst[i * stride - 1];
 
-  for (int y = 0; y < 8; y++) {
-    uint8_t* row = plane + (py + y) * stride;
-    for (int x = 0; x < 8; x++) {
-      int v;
-      switch (mode) {
-        case kChromaVertical:
-          v = top[x];
-          break;
-        case kChromaHorizontal:
-          v = left[y];
-          break;
-        case kChromaPlane:
-          v = planePredict(x, y, 8, top, left, topLeft);
-          break;
-        case kChromaDc:
-        default: {
-          /*
-           * Each 4x4 quadrant of the 8x8 chroma block computes its own DC,
-           * clause 8.3.4.1 - not a simple 8x8-wide average.
-           */
-          int qx = (x >> 2) * 4, qy = (y >> 2) * 4;  // quadrant origin 0 or 4
-          bool topQuad = (qx == 4 && qy == 0);
-          bool leftQuad = (qx == 0 && qy == 4);
-          bool cornerQuad = (qx == 0 && qy == 0);
-          if (cornerQuad) {
-            if (topAvail && leftAvail) {
-              int s = top[0] + top[1] + top[2] + top[3] + left[0] + left[1] +
-                      left[2] + left[3];
-              v = (s + 4) >> 3;
-            } else if (topAvail) {
-              v = (top[0] + top[1] + top[2] + top[3] + 2) >> 2;
-            } else if (leftAvail) {
-              v = (left[0] + left[1] + left[2] + left[3] + 2) >> 2;
-            } else {
-              v = 128;
-            }
-          } else if (topQuad) {
-            if (topAvail) {
-              v = (top[4] + top[5] + top[6] + top[7] + 2) >> 2;
-            } else if (leftAvail) {
-              v = (left[0] + left[1] + left[2] + left[3] + 2) >> 2;
-            } else {
-              v = 128;
-            }
-          } else if (leftQuad) {
-            if (leftAvail) {
-              v = (left[4] + left[5] + left[6] + left[7] + 2) >> 2;
-            } else if (topAvail) {
-              v = (top[0] + top[1] + top[2] + top[3] + 2) >> 2;
-            } else {
-              v = 128;
-            }
-          } else {  // bottom-right quadrant
-            if (topAvail && leftAvail) {
-              int s = top[4] + top[5] + top[6] + top[7] + left[4] + left[5] +
-                      left[6] + left[7];
-              v = (s + 4) >> 3;
-            } else if (topAvail) {
-              v = (top[4] + top[5] + top[6] + top[7] + 2) >> 2;
-            } else if (leftAvail) {
-              v = (left[4] + left[5] + left[6] + left[7] + 2) >> 2;
-            } else {
-              v = 128;
-            }
-          }
-          break;
-        }
+  switch (mode) {
+    case kChromaVertical:
+      copyRowAbove(dst, stride, 8, 8);
+      break;
+    case kChromaHorizontal:
+      for (int y = 0; y < 8; y++) fillBlock(dst + y * stride, stride, 8, 1, left[y]);
+      break;
+    case kChromaPlane:
+      predictPlane(dst, stride, 8, top, left, topLeftAvail ? top[-1] : 0);
+      break;
+    case kChromaDc:
+    default: {
+      // Each 4x4 quadrant has its own DC value, clause 8.3.4.1
+      int topLeft = 128, topRight = 128, bottomLeft = 128, bottomRight = 128;
+      int t0 = 0, t1 = 0, l0 = 0, l1 = 0;
+      if (topAvail) {
+        t0 = sumOfSamples(top, 4);
+        t1 = sumOfSamples(top + 4, 4);
       }
-      row[px + x] = (uint8_t)v;
+      if (leftAvail) {
+        l0 = sumOfSamples(left, 4);
+        l1 = sumOfSamples(left + 4, 4);
+      }
+      if (topAvail && leftAvail) {
+        topLeft = (t0 + l0 + 4) >> 3;
+        topRight = (t1 + 2) >> 2;
+        bottomLeft = (l1 + 2) >> 2;
+        bottomRight = (t1 + l1 + 4) >> 3;
+      } else if (topAvail) {
+        topLeft = bottomLeft = (t0 + 2) >> 2;
+        topRight = bottomRight = (t1 + 2) >> 2;
+      } else if (leftAvail) {
+        topLeft = topRight = (l0 + 2) >> 2;
+        bottomLeft = bottomRight = (l1 + 2) >> 2;
+      }
+      fillBlock(dst, stride, 4, 4, topLeft);
+      fillBlock(dst + 4, stride, 4, 4, topRight);
+      fillBlock(dst + 4 * stride, stride, 4, 4, bottomLeft);
+      fillBlock(dst + 4 * stride + 4, stride, 4, 4, bottomRight);
+      break;
     }
   }
 }

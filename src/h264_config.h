@@ -92,7 +92,7 @@
 #define H264_MAX_PPS 4
 
 /*
- * TINYH264_HOT replaces "inline" for the decoder's innermost loops,
+ * TINYH264_HOT replaces "inline" for the innermost loops,
  * TINYH264_WARM for the functions that run once per macroblock or block. On
  * the ESP32-S3 both are placed in internal RAM ("static" because GCC can't
  * combine inline functions with a section attribute): with the frame buffers
@@ -100,7 +100,9 @@
  * expensive. On the ESP32 only the loops are: its instruction RAM is a
  * separate one of 128KB, which Bluetooth and WiFi need most of. "noinline,
  * noclone" keeps the compiler from storing several copies. The same applies to
- * the RP2350 (both) and the RP2040 (only the loops, ~17KB: it has less RAM).
+ * the RP2350 (both) and the RP2040 (only the loops, ~17KB for the decoder: it
+ * has less RAM). TINYH264_HOT_ENCODER is TINYH264_HOT except on the ESP32: for
+ * loops of the encoder that don't fit there together with Bluetooth and WiFi.
  *
  * Define TINYH264_NO_IRAM to keep the functions in flash; on the ESP32-S3 and
  * RP2350 this gives ~47KB of internal RAM back. This can't be a class like the choice
@@ -124,6 +126,11 @@
 #define TINYH264_WARM TINYH264_HOT
 #else
 #define TINYH264_WARM inline
+#endif
+#if defined(CONFIG_IDF_TARGET_ESP32)
+#define TINYH264_HOT_ENCODER inline
+#else
+#define TINYH264_HOT_ENCODER TINYH264_HOT
 #endif
 
 /*

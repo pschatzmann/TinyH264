@@ -86,6 +86,31 @@ h264_pie_fetch32:
     ret
     .size   h264_pie_fetch32, .-h264_pie_fetch32
 
+// (block, ref, ref_stride, h, k): sum of absolute differences, 16 pixels wide.
+// Not a translation: unlike the S3, the P4 can compare and multiply unsigned
+// bytes. |a - b| = max(a, b) - min(a, b)
+    .balign 4
+    .global h264_pie_sad16
+    .type   h264_pie_sad16, @function
+h264_pie_sad16:
+    esp.vld.128.ip q6, a4, 0    // 1
+    esp.zero.xacc
+    addi a2, a2, -16
+1:
+    esp.ld.128.usar.ip q0, a1, 16
+    esp.vld.128.xp q1, a1, a2
+    esp.vld.128.ip q4, a0, 16
+    esp.src.q q2, q0, q1
+    addi    a3, a3, -1
+    esp.vmax.u8 q3, q4, q2
+    esp.vmin.u8 q5, q4, q2
+    esp.vsub.u8 q3, q3, q5
+    esp.vmulas.u8.xacc q3, q6
+    bnez    a3, 1b
+    esp.movx.r.xacc.l a0
+    ret
+    .size   h264_pie_sad16, .-h264_pie_sad16
+
 // (dst, src, src_stride, h, k): unaligned 16 pixels -> intermediate buffer
     .balign 4
     .global h264_pie_fetch16

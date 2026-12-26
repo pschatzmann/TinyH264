@@ -46,15 +46,11 @@
 // was trusted). No struct spans more than a handful of fields, so there
 // is no padding-count arithmetic left to get wrong.
 //
-// Chip revision scope: this targets ESP32-P4 chip revision <3.0 ("hw_ver1"
-// register layout - real early-silicon boards, including the one this
-// was developed and smoke-tested against). Revision >=3.0 ("hw_ver3")
-// has a materially different register layout in places (more input
-// pixel formats via registers hw_ver1 doesn't have; a dedicated
-// bitstream-overflow interrupt bit hw_ver1 lacks) and is deliberately
-// NOT supported here - gated via `CONFIG_ESP32P4_REV_MIN_FULL` (this
-// build's configured minimum chip revision) being < 300, matching
-// exactly how Espressif's own component gates the same split.
+// Chip revision scope: developed on a revision 1.3 chip against the register
+// layout of revisions <3.0 ("hw_ver1"). Revision >=3.0 ("hw_ver3") adds
+// features (more input pixel formats, a bitstream-overflow interrupt), which
+// aren't used here, but what this file needs works the same: tested on revision
+// 3.2 with 468 combinations of size and QP, and with real video.
 //
 // **Validation status - read before trusting this file**: unlike every
 // other part of this project (pixel-diffed against real ffmpeg output),
@@ -102,9 +98,7 @@
 //   YUV420) - this file converts from TinyH264's own planar YUV420
 //   source into that format; see `convertYuv420ToPackedOuyyEvyy()`.
 
-#if defined(CONFIG_IDF_TARGET_ESP32P4) &&     \
-    (!defined(CONFIG_ESP32P4_REV_MIN_FULL) || \
-     CONFIG_ESP32P4_REV_MIN_FULL < 300)
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
 #define TINYH264_HW_ENCODER_P4_AVAILABLE 1
 #endif
 
@@ -919,8 +913,10 @@ class HwEncoderP4 : public SoftwareEncoder {
   explicit HwEncoderP4(MemoryResource& memRes, int width = 0,
                         int height = 0, int keyframeInterval = 0,
                         MotionCompensation& motionComp =
-                            defaultMotionCompensation())
-      : SoftwareEncoder(memRes, width, height, keyframeInterval, motionComp) {}
+                            defaultMotionCompensation(),
+                        MotionEstimation& motionEst = defaultMotionEstimation())
+      : SoftwareEncoder(memRes, width, height, keyframeInterval, motionComp,
+                        motionEst) {}
 
   ~HwEncoderP4() { close(); }
 
@@ -1418,9 +1414,9 @@ class HwEncoderP4 : public SoftwareEncoder {
     // relative to the *absolute* start of `dst` (matching Espressif's
     // own esp_h264_enc_hw_slice_header_align8() formula, ported
     // verbatim - see that function's own comment), not relative to
-    // just the header. For I-frames, the preceding SPS/PPS
-    // (nalStartOffset ~20+) always keeps the natural split point past
-    // the slice's own start code. P-frames have no such prefix
+    // just the header. For I-frames, whether it is past the slice's own
+    // start code depends on the length of the preceding SPS/PPS, which
+    // is handled below. P-frames have no such prefix
     // (nalStartOffset == 0 otherwise) - and once the held-back region
     // reaches its documented maximum (7 bytes) it reaches all the way
     // back into the start code itself. The hardware's own CAVLC
@@ -1450,13 +1446,6 @@ class HwEncoderP4 : public SoftwareEncoder {
       dst[o++] = 0x80; dst[o++] = 0x80; dst[o++] = 0x80;  // non-zero filler
     }
 
-    size_t nalStartOffset = o;
-    if (o + 5 > dstCapacity) return 0;
-    dst[o++] = 0; dst[o++] = 0; dst[o++] = 0; dst[o++] = 1;
-    uint8_t nalRefIdc = isIdr ? 3 : 2;
-    uint8_t nalType = isIdr ? 5 : 1;
-    dst[o++] = (uint8_t)(((nalRefIdc & 3) << 5) | (nalType & 0x1f));
-
     uint8_t rawHeader[16] = {0};
     BitWriter hbw(rawHeader, sizeof(rawHeader));
     if (isIdr) {
@@ -1466,28 +1455,43 @@ class HwEncoderP4 : public SoftwareEncoder {
       // - no live rate control, matching this file's documented scope.
       writeSliceHeaderP(hbw, hwFrameNum_, hwQp_, hwQp_, /*dbEna=*/true);
     }
-    if (hbw.error()) return 0;
+    if (hbw.error()) return false;
     size_t rawBits = hbw.bitsWritten();
     size_t wholeBytes = rawBits / 8;
     int remainderBits = (int)(rawBits % 8);
 
+    // The start code, the NAL header and the escaped slice header
+    uint8_t nalRefIdc = isIdr ? 3 : 2;
+    uint8_t nalType = isIdr ? 5 : 1;
+    uint8_t nal[32] = {
+        0, 0, 0, 1, (uint8_t)(((nalRefIdc & 3) << 5) | (nalType & 0x1f))};
+    size_t nalLen = 5;
     int zeroRun = 0;
     for (size_t i = 0; i < wholeBytes; i++) {
       uint8_t b = rawHeader[i];
       if (zeroRun >= 2 && b <= 3) {
-        if (o >= dstCapacity) return 0;
-        dst[o++] = 0x03;
+        nal[nalLen++] = 0x03;
         zeroRun = 0;
       }
-      if (o >= dstCapacity) return 0;
-      dst[o++] = b;
+      nal[nalLen++] = b;
       zeroRun = (b == 0) ? zeroRun + 1 : 0;
     }
-    size_t escapedWholeByteCount = o - (nalStartOffset + 5);
-    if (remainderBits > 0) {
-      if (o >= dstCapacity) return 0;
-      dst[o++] = rawHeader[wholeBytes];
+    size_t escapedWholeByteCount = nalLen - 5;
+
+    // The split point below is the last 8-byte boundary in this header. It must
+    // not be inside the start code, which depends on the length of the SPS and
+    // PPS, i.e. on the size and QP. If it is, put zero bytes in front of the
+    // start code, which Annex B allows (trailing_zero_8bits).
+    while (((o + nalLen) & ~(size_t)7) < o + 4) {
+      if (o >= dstCapacity) return false;
+      dst[o++] = 0;
     }
+
+    size_t nalStartOffset = o;
+    if (remainderBits > 0) nal[nalLen++] = rawHeader[wholeBytes];
+    if (o + nalLen > dstCapacity) return false;
+    memcpy(dst + o, nal, nalLen);
+    o += nalLen;
 
     // 8-byte-alignment split (relative to dst[0], matching Espressif's
     // own `esp_h264_enc_hw_slice_header_align8()` - see file header's
@@ -1504,17 +1508,14 @@ class HwEncoderP4 : public SoftwareEncoder {
     size_t blen = bitLen >> 3;
     size_t unalignedBlen = blen & 7;
     uint8_t* src = dst + (blen & ~(size_t)7);
-    // Safety net for the AUD padding above: the split point must never
-    // fall before nalStartOffset+4, or the held-back region reaches
-    // into the NAL's own Annex-B start code - see the AUD comment
-    // above for the full mechanism. 9 bytes of P-frame padding covers
-    // this project's current, fixed P-frame header bit length; this
-    // catches it explicitly (rather than silently corrupting output
-    // again) if that ever stops being true.
+    // Safety net for the padding above: the split point must never fall
+    // before nalStartOffset+4, or the held-back region reaches into the
+    // NAL's own Annex-B start code - see the AUD comment above for the full
+    // mechanism.
     if ((size_t)(src - dst) < nalStartOffset + 4) {
       H264LOG.error(
           "HwEncoderP4: 8-byte split point (%zu) fell before nalStartOffset+4 "
-          "(%zu) - AUD padding invariant violated",
+          "(%zu) - padding invariant violated",
           (size_t)(src - dst), nalStartOffset + 4);
       return 0;
     }
@@ -1529,7 +1530,8 @@ class HwEncoderP4 : public SoftwareEncoder {
                                           sliceHeaderBits);
 
     size_t outFrameLen = (size_t)(src - dst);
-    hw_p4_detail::cacheWriteback(dst, (bitLen + 7) >> 3);
+    // All of it and not just the header: see dmaBufferAlloc()
+    hw_p4_detail::cacheWriteback(dst, dstCapacity);
 
     if (dstCapacity <= outFrameLen) return 0;
     // eof=0 - REVERTED from an earlier "eof=1" change. That change was
@@ -1669,13 +1671,19 @@ class HwEncoderP4 : public SoftwareEncoder {
   static uint8_t* internalAlloc(size_t size) {
     return (uint8_t*)heap_caps_malloc(size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   }
-  static uint8_t* alignedAlloc8(size_t size) {
-    // +8 slack so ALIGN_UP(ptr,8) always has `size` real bytes available
-    // after it, matching Espressif's own `ALIGN_UP(malloc'd ptr, 8)`
-    // pattern (their allocator itself over-aligns to the cache line; a
-    // plain heap_caps_malloc() here does not, hence the extra slack
-    // instead).
-    return internalAlloc(size + 8);
+  /// Allocates a buffer the hardware writes to; use it with alignUp64().
+  /// It doesn't share a cache line with other data, and the cache has no
+  /// modified lines of it: the CPU would write them to memory at any later
+  /// time, over the data of the hardware (seen as wrong P pictures for some
+  /// sizes, depending on what the memory was used for before).
+  static uint8_t* dmaBufferAlloc(size_t size) {
+    size += 2 * 64;
+    uint8_t* raw = internalAlloc(size);
+    if (raw) hw_p4_detail::cacheWriteback(raw, size);
+    return raw;
+  }
+  static uint8_t* alignUp64(uint8_t* p) {
+    return (uint8_t*)(((uintptr_t)p + 63u) & ~(uintptr_t)63u);
   }
   static uint8_t* alignUp8(uint8_t* p) {
     uintptr_t v = (uintptr_t)p;
@@ -1692,11 +1700,7 @@ class HwEncoderP4 : public SoftwareEncoder {
   /// document 8-byte alignment as guaranteed for an arbitrary allocation
   /// size (16 bytes, `sizeof(H264DmaDesc)`, in every caller here), so an
   /// unaligned descriptor address was a real, silent possibility this
-  /// port never accounted for. This project's own picture/reference/
-  /// deblock BUFFERS already went through the equivalent
-  /// `alignedAlloc8()`/`alignUp8()` pattern - this was a real gap
-  /// specifically in the descriptor allocations, which used plain
-  /// `internalAlloc()` instead.
+  /// port never accounted for.
   static uint8_t* internalAllocAligned8(size_t size, uint8_t** outRaw) {
     uint8_t* raw = internalAlloc(size + 8);
     *outRaw = raw;
@@ -1731,15 +1735,15 @@ class HwEncoderP4 : public SoftwareEncoder {
     uint32_t refSize = 3u * 16u * (16u + 8u) * (uint32_t)mbWidth_ + 7u;
     uint32_t dbSize = (uint32_t)mbWidth_ * (uint32_t)mbHeight_ * 384u + 16u;
     uint32_t dbTmpSize = (uint32_t)mbWidth_ * hw_p4_detail::kDbtmp4LinesRowLength + 79u;
-    refBuf_ = alignedAlloc8(refSize);
-    dbBuf_ = alignedAlloc8(dbSize);
-    dbTmpBuf_ = alignedAlloc8(dbTmpSize);
+    refBuf_ = dmaBufferAlloc(refSize);
+    dbBuf_ = dmaBufferAlloc(dbSize);
+    dbTmpBuf_ = dmaBufferAlloc(dbTmpSize);
     return refBuf_ && dbBuf_ && dbTmpBuf_;
   }
 
   void configureStaticDescriptors() {
     using namespace hw_p4_detail;
-    uint8_t* refAligned = alignUp8(refBuf_);
+    uint8_t* refAligned = alignUp64(refBuf_);
     configureDesc(dscRef_, /*en2d=*/true, /*mode=*/1, /*vb=*/3, /*hb=*/256,
                   /*eof=*/1, /*owner=*/1, /*va=*/3,
                   (uint16_t)(256 * mbWidth_), refAligned, dscRef_);
@@ -1750,7 +1754,7 @@ class HwEncoderP4 : public SoftwareEncoder {
                              (uint32_t)(mbHeight_ - 1) +
                          (kDbtmp12LinesRowLength + kDbtmp4LinesRowLength) *
                              (uint32_t)mbWidth_;
-    uint8_t* dbAligned = alignUp8(dbBuf_);
+    uint8_t* dbAligned = alignUp64(dbBuf_);
     configureDesc(dscDb_[0], false, 0, (uint16_t)(size12_4 & 0x3fff),
                   (uint16_t)(size12_4 & 0x3fff), 1, 1,
                   (uint16_t)(size12_4 >> 14), (uint16_t)(size12_4 >> 14),
@@ -1774,7 +1778,7 @@ class HwEncoderP4 : public SoftwareEncoder {
     dmaSetInLinkAddr(kInCh(1), (uint32_t)(uintptr_t)dscDb_[3]);
 
     uint32_t sizeDbtmp = kDbtmp4LinesRowLength * (uint32_t)mbWidth_;
-    uint8_t* dbTmpAligned = alignUp8(dbTmpBuf_);
+    uint8_t* dbTmpAligned = alignUp64(dbTmpBuf_);
     configureDesc(dscDbtmp_[0], false, 0, (uint16_t)(sizeDbtmp & 0x3fff),
                   (uint16_t)(sizeDbtmp & 0x3fff), 1, 1,
                   (uint16_t)(sizeDbtmp >> 14), (uint16_t)(sizeDbtmp >> 14),

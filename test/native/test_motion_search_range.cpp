@@ -1,7 +1,7 @@
 /*
  * Desktop-only test: verifies Encoder::setMotionSearchRange()/
  * TinyH264Encoder::setMotionSearchRange() (see
- * h264_macroblock_encode_inter.h's motionSearch16x16() for the
+ * h264_macroblock_encode_inter.h's exhaustiveSearch() for the
  * mechanism) - the runtime-configurable +/-pixel motion search window,
  * added per user request as the "shrink the search range" option
  * documented in the Optimizations wiki page's "Encoding" chapter.

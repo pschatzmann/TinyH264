@@ -1,7 +1,7 @@
 /*
  * Desktop-only test: verifies Encoder::setMotionSearchAlgorithm()/
  * TinyH264Encoder::setMotionSearchAlgorithm() (see
- * h264_macroblock_encode_inter.h's motionSearch16x16Fast() for the
+ * h264_macroblock_encode_inter.h's diamondSearch() for the
  * mechanism) - the opt-in Diamond Search alternative to the default
  * exhaustive motion search, the "Fast search algorithm" option
  * the Optimizations wiki page previously listed as still open.

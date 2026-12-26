@@ -25,9 +25,8 @@
  * encoders directly with mbTypeOffset=5 - see shouldUseIntraInPSlice()
  * below and Encoder::encodePFrame(), h264_encoder.h, for the per-
  * macroblock decision) - no P_16x8/P_8x16/P_8x8 sub-partitioning yet.
- * Motion estimation is a small integer-pel-only full search (see
- * motionSearch16x16()) - no sub-pel refinement, no fast-search algorithm
- * (diamond/hex/etc) - consistent with this encoder's whole "correctness
+ * Motion estimation only uses full pixels (see motionSearch()) - no sub-pel
+ * refinement - consistent with this encoder's whole "correctness
  * and simplicity first, not maximal compression efficiency" design
  * center (see the Encoding wiki page).
  */
@@ -35,195 +34,275 @@
 namespace tinyh264 {
 
 /**
- * Sum of absolute differences between the current macroblock's 16x16
- * source region and the reference picture at integer-pel offset
- * (dx,dy) from the macroblock's own position - motion search's cost
- * function. Uses clampedSample() (common/h264_motion.h) for the
- * reference fetch, so candidate offsets that would read outside the
- * reference picture are handled the same edge-replicated way real
- * motion compensation (motionCompLuma()) treats them - the search cost
- * and the actual reconstruction cost agree.
- *
- * Bounds-checks the whole 16x16 block *once* up front rather than once
- * per pixel: for the common case (a macroblock/candidate-offset pair
- * that stays fully inside the reference picture - true for most of a
- * full search's ~289 candidates outside the outermost ring of
- * macroblocks), this drops straight into a branch-free inner loop
- * instead of paying clampedSample()'s 4 comparisons per pixel 256 times
- * over. Bit-for-bit identical result either way - this is purely a
- * measured real bottleneck (motionSearch16x16() below calls this ~290
- * times per macroblock; QCIF encode measured 1.8s/P-frame on real
- * ESP32/RP2040 hardware before this fix), not a behavior change.
+ * The part of the reference picture in which the motion search looks for the
+ * current macroblock. Positions beyond the edge of the picture are handled the
+ * same way as by the motion compensation, i.e. the edge pixels are repeated:
+ * for that, the area is copied once, if it isn't too large.
  */
-inline int sad16x16At(const MbEncodeContext& ctx,
-                       const Frame& ref, int dx, int dy) {
-  int px = ctx.mbX * 16, py = ctx.mbY * 16;
+class SearchArea {
+ public:
+  SearchArea(const MbEncodeContext& ctx, const Frame& ref, int range)
+      : ctx_(ctx), ref_(ref) {
+    const int px = ctx.mbX * 16, py = ctx.mbY * 16;
+    const int size = 16 + 2 * range;
+    if (windowInside(ref.width, ref.height, px - range, py - range, size, size)) {
+      center_ = ref.yRow(py) + px;
+      stride_ = ref.strideY;
+    } else if (range <= kMaxCopiedRange) {
+      copyWindowClamped(ref.y(), ref.strideY, ref.width, ref.height, px - range,
+                        py - range, size, size, copy_, kCopyStride);
+      center_ = copy_ + range * kCopyStride + range;
+      stride_ = kCopyStride;
+    }
+  }
+
+  /// SAD of the macroblock and the reference picture at the offset (dx,dy).
+  /// Only exact if it is below `limit`, see MotionEstimation.
+  int sad(int dx, int dy, int limit) {
+    if (center_ != nullptr) {
+      return ctx_.motionEst->sad16x16(ctx_.blockY, at(dx, dy), stride_, limit);
+    }
+    const int x = ctx_.mbX * 16 + dx, y = ctx_.mbY * 16 + dy;
+    if (windowInside(ref_.width, ref_.height, x, y, 16, 16)) {
+      return ctx_.motionEst->sad16x16(ctx_.blockY, ref_.yRow(y) + x,
+                                      ref_.strideY, limit);
+    }
+    copyWindowClamped(ref_.y(), ref_.strideY, ref_.width, ref_.height, x, y, 16,
+                      16, copy_, 16);
+    return ctx_.motionEst->sad16x16(ctx_.blockY, copy_, 16, limit);
+  }
+
+  /// True if all pixels can be accessed with at().
+  bool direct() const { return center_ != nullptr; }
+  const uint8_t* at(int dx, int dy) const { return center_ + dy * stride_ + dx; }
+  int stride() const { return stride_; }
+
+ private:
+  static constexpr int kMaxCopiedRange = 8;
+  static constexpr int kCopyStride = 16 + 2 * kMaxCopiedRange;
+
+  const MbEncodeContext& ctx_;
+  const Frame& ref_;
+  const uint8_t* center_ = nullptr;
+  int stride_ = 0;
+  // The SIMD kernels read up to 16 bytes more than they need
+  alignas(16) uint8_t copy_[kCopyStride * kCopyStride + 16];
+};
+
+/**
+ * Sums of all 8x8 pixel blocks in two lines of the search area, 8 lines apart:
+ * together they give the sums of the 4 quarters of each 16x16 candidate in one
+ * line. The next line is calculated from the previous one.
+ */
+class CandidateSums {
+ public:
+  static constexpr int kMaxRange = 16;
+
+  /// For the candidates in line `dy`, the first line of the search.
+  CandidateSums(const SearchArea& area, int range, int dy)
+      : area_(area), range_(range), width_(16 + 2 * range), dy_(dy) {
+    for (int half = 0; half < 2; half++) {
+      for (int x = 0; x < width_; x++) columns_[half][x] = 0;
+      for (int y = 0; y < 8; y++) {
+        const uint8_t* row = area.at(-range, dy + half * 8 + y);
+        for (int x = 0; x < width_; x++) columns_[half][x] += row[x];
+      }
+    }
+    sumRows();
+  }
+
+  /// Moves on to the next line.
+  void nextLine() {
+    const uint8_t* row0 = area_.at(-range_, dy_);
+    const uint8_t* row8 = area_.at(-range_, dy_ + 8);
+    const uint8_t* row16 = area_.at(-range_, dy_ + 16);
+    for (int x = 0; x < width_; x++) {
+      const int middle = row8[x];
+      columns_[0][x] = (uint16_t)(columns_[0][x] + middle - row0[x]);
+      columns_[1][x] = (uint16_t)(columns_[1][x] + row16[x] - middle);
+    }
+    dy_++;
+    sumRows();
+  }
+
+  /// A value the SAD of the candidate `dx` in this line can't be below:
+  /// |sum(a) - sum(b)| <= sum(|a - b|), for each quarter.
+  inline __attribute__((always_inline)) int minimumSad(
+      int dx, const int* blockSums) const {
+    const uint16_t* top = &sums_[0][dx + range_];
+    const uint16_t* bottom = &sums_[1][dx + range_];
+    return abs(blockSums[0] - top[0]) + abs(blockSums[1] - top[8]) +
+           abs(blockSums[2] - bottom[0]) + abs(blockSums[3] - bottom[8]);
+  }
+
+ private:
+  inline __attribute__((always_inline)) void sumRows() {
+    for (int half = 0; half < 2; half++) {
+      const uint16_t* columns = columns_[half];
+      uint16_t* sums = sums_[half];
+      int sum = 0;
+      for (int x = 0; x < 8; x++) sum += columns[x];
+      sums[0] = (uint16_t)sum;
+      for (int x = 8; x < width_; x++) {
+        sum += columns[x] - columns[x - 8];
+        sums[x - 7] = (uint16_t)sum;
+      }
+    }
+  }
+
+  const SearchArea& area_;
+  const int range_, width_;
+  int dy_;
+  uint16_t columns_[2][16 + 2 * kMaxRange];
+  uint16_t sums_[2][16 + 2 * kMaxRange];
+};
+
+/// A candidate of the motion search, integer pixels.
+struct MotionCandidate {
+  int dx = 0, dy = 0;
   int sad = 0;
-  int rx = px + dx, ry = py + dy;
-  if (rx >= 0 && ry >= 0 && rx + 16 <= ref.width && ry + 16 <= ref.height) {
-    for (int y = 0; y < 16; y++) {
-      const uint8_t* src = ctx.srcY + (size_t)(py + y) * ctx.srcStrideY + px;
-      const uint8_t* refRow = ref.y() + (size_t)(ry + y) * ref.strideY + rx;
-      for (int x = 0; x < 16; x++) {
-        sad += abs((int)src[x] - (int)refRow[x]);
-      }
-    }
-    return sad;
-  }
-  for (int y = 0; y < 16; y++) {
-    const uint8_t* src = ctx.srcY + (size_t)(py + y) * ctx.srcStrideY + px;
-    for (int x = 0; x < 16; x++) {
-      int rv = clampedSample(ref.y(), ref.strideY, ref.width, ref.height,
-                              px + x + dx, py + y + dy);
-      sad += abs((int)src[x] - rv);
-    }
-  }
-  return sad;
-}
+  int cost = 0;  ///< sad, plus a bit for longer vectors
+};
 
 /**
- * Small integer-pel full search over +/-range pixels for the best
- * 16x16 motion vector, SAD-based with a light bias toward smaller
- * displacement (cheaper mvd_l0 to signal, and real motion in typical
- * content is usually small frame-to-frame) - not a rate-distortion-
- * optimal search, a fast/simple one (see file header comment). Writes
- * the winning MV in quarter-pel units (integer-pel search, so the low 2
- * bits are always 0 - sub-pel refinement is a natural future
- * improvement, not implemented yet) into `outMv`; returns that MV's raw
- * SAD (not including the magnitude bias, which is a search-time-only
- * tiebreaker, not part of the reported cost).
- *
- * `range` defaults to 8 (this project's original, still-default search
- * window) - see Encoder::setMotionSearchRange()/
- * TinyH264Encoder::setMotionSearchRange() for the public, runtime-
- * configurable entry point. Search cost is O(range^2) ((2*range+1)^2
- * candidates, each a 256-pixel SAD - see the Optimizations wiki page's
- * "Encoding" chapter for measured numbers): halving `range` roughly
- * quarters the candidate count, at the cost of not finding motion
- * vectors larger than `range` pixels/frame - real motion beyond that
- * still gets coded, just via a larger residual instead of a matching
- * MV, so this trades encode speed for compression efficiency on
- * fast-moving content, not correctness.
- */
-inline int motionSearch16x16(const MbEncodeContext& ctx,
-                              const Frame& ref, int16_t* outMv,
-                              int range = 8) {
-  int bestSad = sad16x16At(ctx, ref, 0, 0);
-  int bestDx = 0, bestDy = 0;
-  for (int dy = -range; dy <= range; dy++) {
-    for (int dx = -range; dx <= range; dx++) {
-      if (dx == 0 && dy == 0) continue;
-      int sad = sad16x16At(ctx, ref, dx, dy);
-      int cost = sad + (abs(dx) + abs(dy));
-      int bestCost = bestSad + (abs(bestDx) + abs(bestDy));
-      if (cost < bestCost) {
-        bestSad = sad;
-        bestDx = dx;
-        bestDy = dy;
-      }
-    }
-  }
-  outMv[0] = (int16_t)(bestDx * 4);
-  outMv[1] = (int16_t)(bestDy * 4);
-  return bestSad;
-}
-
-/**
- * Which search motionSearch16x16Dispatch() (h264_encoder.h) uses -
- * `Exhaustive` (the default, unchanged since this project's first P-frame
- * milestone) is motionSearch16x16() above; `Fast` is
- * motionSearch16x16Fast() below. See Encoder::setMotionSearchAlgorithm()/
- * TinyH264Encoder::setMotionSearchAlgorithm() for the public entry point.
+ * Which search motionSearch() uses: `Exhaustive` (the default) finds the best
+ * match within the range, see exhaustiveSearch(), `Fast` usually does, see
+ * diamondSearch(). Set with TinyH264Encoder::setMotionSearchAlgorithm().
  */
 enum class MotionSearchAlgorithm { Exhaustive, Fast };
 
 /**
  * Classic Diamond Search (Zhu & Ma, 2000) - checks ~15-30 candidates on
- * typical content instead of exhaustive search's `(2*range+1)^2` (289 at
- * the default range=8), at the cost of being a *local* search: it can
- * settle on a locally-good match that isn't the true global-best SAD
- * (data-dependent - see the Optimizations wiki page's "Encoding" chapter,
- * "Fast search algorithm" for the original motivation and why this is
- * opt-in, not the default). Same cost function and MV-encoding convention
- * as motionSearch16x16() (a light magnitude bias, quarter-pel output units,
- * bounded to +/-range) so the two are drop-in alternatives for the same
- * call site.
+ * typical content instead of the (2*range+1)^2 of the exhaustive search, at
+ * the cost of being a *local* search: it can settle on a locally-good match
+ * that isn't the true global-best SAD (data-dependent - see the Optimizations
+ * wiki page). The cost function is the same.
  *
- * Starts at (0,0) (this project's zero-motion prior - real content
- * usually has small frame-to-frame motion, so this is normally already
- * close to the true best match) and alternates two diamond-shaped probe
- * patterns around a moving search center:
- *  - LDSP (Large Diamond Search Pattern, radius 2, 8 points): evaluated
- *    around the current center; if any point beats the center, the center
- *    moves there and LDSP repeats around the new center; if none does,
- *    the search has converged and moves on to SDSP.
- *  - SDSP (Small Diamond Search Pattern, radius 1, 4 points): one final
- *    refinement pass once LDSP converges - this is what lets the result
- *    land on a match LDSP's radius-2 steps would otherwise step over.
+ * Starts at (0,0), as real content usually has small frame-to-frame motion,
+ * and compares the center with the 8 positions at a distance of 2 (|dx| + |dy|).
+ * If one is better, it becomes the new center and this is repeated. In the end
+ * the 4 direct neighbors are checked, which the larger steps may have missed.
  *
- * LDSP is capped at `2*range+1` iterations (each iteration can only move
- * the center by up to 2 pixels toward the range boundary, so this is
- * already more than enough to reach it from (0,0) - a real hard bound,
- * not just a typical-case expectation) so pathological content can't turn
- * this into an unbounded loop; real content converges in a handful of
- * iterations, well under that cap.
+ * It is limited to 2*range+1 steps, more than it can take to reach the edge.
  */
-inline int motionSearch16x16Fast(const MbEncodeContext& ctx,
-                                  const Frame& ref, int16_t* outMv,
-                                  int range = 8) {
-  static const int kLdspDx[8] = {0, 0, -1, 1, -1, 1, -2, 2};
-  static const int kLdspDy[8] = {-2, 2, -1, -1, 1, 1, 0, 0};
-  static const int kSdspDx[4] = {0, 0, -1, 1};
-  static const int kSdspDy[4] = {-1, 1, 0, 0};
+TINYH264_HOT_ENCODER MotionCandidate diamondSearch(SearchArea& area, int range) {
+  static const int8_t kLarge[8][2] = {{0, -2}, {0, 2},  {-1, -1}, {1, -1},
+                                      {-1, 1}, {1, 1},  {-2, 0},  {2, 0}};
+  static const int8_t kSmall[4][2] = {{0, -1}, {0, 1}, {-1, 0}, {1, 0}};
 
-  int bestDx = 0, bestDy = 0;
-  int bestSad = sad16x16At(ctx, ref, 0, 0);
-  int bestCost = bestSad;  // + abs(0) + abs(0)
+  MotionCandidate best;
+  best.sad = best.cost = area.sad(0, 0, 0x7FFFFFFF);
+  auto check = [&](int dx, int dy) {
+    if (dx < -range || dx > range || dy < -range || dy > range) return;
+    int length = abs(dx) + abs(dy);
+    int sad = area.sad(dx, dy, best.cost - length);
+    if (sad + length < best.cost) {
+      best.dx = dx;
+      best.dy = dy;
+      best.sad = sad;
+      best.cost = sad + length;
+    }
+  };
 
   int cx = 0, cy = 0;
-  int maxIterations = 2 * range + 1;
-  for (int iter = 0; iter < maxIterations; iter++) {
-    int roundBestDx = cx, roundBestDy = cy;
-    int roundBestSad = bestSad, roundBestCost = bestCost;
-    bool improved = false;
-    for (int i = 0; i < 8; i++) {
-      int dx = cx + kLdspDx[i], dy = cy + kLdspDy[i];
-      if (dx < -range || dx > range || dy < -range || dy > range) continue;
-      int sad = sad16x16At(ctx, ref, dx, dy);
-      int cost = sad + (abs(dx) + abs(dy));
-      if (cost < roundBestCost) {
-        roundBestCost = cost;
-        roundBestSad = sad;
-        roundBestDx = dx;
-        roundBestDy = dy;
-        improved = true;
+  int previousX = 0, previousY = 1000;  // the center before
+  for (int i = 0; i < 2 * range + 1; i++) {
+    for (int k = 0; k < 8; k++) {
+      int dx = cx + kLarge[k][0], dy = cy + kLarge[k][1];
+      // Was already checked around the previous center, and wasn't better
+      int distance = abs(dx - previousX) + abs(dy - previousY);
+      if (distance == 0 || distance == 2) continue;
+      check(dx, dy);
+    }
+    if (best.dx == cx && best.dy == cy) break;
+    previousX = cx;
+    previousY = cy;
+    cx = best.dx;
+    cy = best.dy;
+  }
+  for (int k = 0; k < 4; k++) check(cx + kSmall[k][0], cy + kSmall[k][1]);
+  return best;
+}
+
+/**
+ * Integer-pel full search over +/-range pixels, SAD-based with a light bias
+ * toward smaller displacement (cheaper mvd_l0 to signal, and real motion in
+ * typical content is usually small frame-to-frame). Of several candidates with
+ * the same cost (0,0) is preferred, then the first one from top to bottom and
+ * left to right.
+ *
+ * The result is the same as comparing all candidates, but only few need it:
+ * the diamond search gives a good first match, and CandidateSums quickly rules
+ * out most of the others, because they can't be better.
+ */
+TINYH264_HOT_ENCODER MotionCandidate exhaustiveSearch(const MbEncodeContext& ctx,
+                                               SearchArea& area, int range) {
+  MotionCandidate best = diamondSearch(area, range);
+  if (best.dx == 0 && best.dy == 0 && best.sad == 0) return best;
+  int blockSums[4] = {0, 0, 0, 0};
+  for (int y = 0; y < 16; y++) {
+    const uint8_t* row = ctx.blockY + y * 16;
+    for (int x = 0; x < 8; x++) {
+      blockSums[y >> 3 << 1] += row[x];
+      blockSums[(y >> 3 << 1) + 1] += row[x + 8];
+    }
+  }
+
+  auto check = [&](int dx, int dy, int minimum) {
+    // A candidate before the best one also wins with the same cost
+    int length = abs(dx) + abs(dy);
+    bool before = (best.dx != 0 || best.dy != 0) &&
+                  (dy < best.dy || (dy == best.dy && dx < best.dx) ||
+                   (dx == 0 && dy == 0));
+    int limit = best.cost - length + (before ? 1 : 0);
+    if (minimum >= limit) return;
+    int sad = area.sad(dx, dy, limit);
+    if (sad < limit) {
+      best.dx = dx;
+      best.dy = dy;
+      best.sad = sad;
+      best.cost = sad + length;
+    }
+  };
+
+  if (area.direct() && range <= CandidateSums::kMaxRange) {
+    CandidateSums sums(area, range, -range);
+    for (int dy = -range; dy <= range; dy++) {
+      for (int dx = -range; dx <= range; dx++) {
+        int minimum = sums.minimumSad(dx, blockSums);
+        if (minimum <= best.cost) check(dx, dy, minimum);
       }
+      if (dy < range) sums.nextLine();
     }
-    if (!improved) break;
-    bestCost = roundBestCost;
-    bestSad = roundBestSad;
-    bestDx = roundBestDx;
-    bestDy = roundBestDy;
-    cx = bestDx;
-    cy = bestDy;
-  }
-
-  for (int i = 0; i < 4; i++) {
-    int dx = cx + kSdspDx[i], dy = cy + kSdspDy[i];
-    if (dx < -range || dx > range || dy < -range || dy > range) continue;
-    int sad = sad16x16At(ctx, ref, dx, dy);
-    int cost = sad + (abs(dx) + abs(dy));
-    if (cost < bestCost) {
-      bestCost = cost;
-      bestSad = sad;
-      bestDx = dx;
-      bestDy = dy;
+  } else {
+    for (int dy = -range; dy <= range; dy++) {
+      for (int dx = -range; dx <= range; dx++) check(dx, dy, 0);
     }
   }
+  return best;
+}
 
-  outMv[0] = (int16_t)(bestDx * 4);
-  outMv[1] = (int16_t)(bestDy * 4);
-  return bestSad;
+/**
+ * Finds the motion vector of the current macroblock and writes it to `outMv`,
+ * in quarter-pel units (the search uses full pixels, so the low 2 bits are
+ * always 0 - sub-pel refinement is a natural future improvement, not
+ * implemented yet). Returns its SAD, without the bias for its length. `range`
+ * is the largest offset in each direction, see
+ * TinyH264Encoder::setMotionSearchRange(). Motion beyond it still gets coded,
+ * just with a larger residual.
+ *
+ * Not inlined, so that SearchArea is only on the stack during the search.
+ */
+__attribute__((noinline)) TINYH264_WARM int motionSearch(
+    const MbEncodeContext& ctx, const Frame& ref, int16_t* outMv, int range,
+    MotionSearchAlgorithm algorithm) {
+  SearchArea area(ctx, ref, range);
+  MotionCandidate best = algorithm == MotionSearchAlgorithm::Fast
+                             ? diamondSearch(area, range)
+                             : exhaustiveSearch(ctx, area, range);
+  outMv[0] = (int16_t)(best.dx * 4);
+  outMv[1] = (int16_t)(best.dy * 4);
+  return best.sad;
 }
 
 /**
@@ -237,7 +316,7 @@ inline int motionSearch16x16Fast(const MbEncodeContext& ctx,
  * `intraSad` is I_16x16's real best-mode SAD (the caller already ran
  * chooseIntra16x16Mode() to get it - see the same reasoning in
  * shouldUseIntra4x4()'s own comment for why reusing it here is cheap);
- * `interSad` is P_16x16's real best-match SAD from motionSearch16x16().
+ * `interSad` is P_16x16's real best-match SAD from motionSearch().
  * `kInterFavorMargin` deliberately biases *toward* keeping Inter unless
  * Intra is clearly better: real video content usually favors Inter
  * (temporal redundancy is normally stronger than spatial), so an
@@ -288,57 +367,9 @@ inline void motionCompensate16x16(MbEncodeContext& ctx,
 }
 
 /**
- * Chroma transform/quantize for an Inter macroblock - structurally the
- * same math as quantizeChromaIntra() (h264_macroblock_encode.h), minus
- * the chroma mode search/signaling (Inter macroblocks have no
- * intra_chroma_pred_mode at all - chroma prediction is whatever motion
- * compensation already wrote into ctx.frame, matching
- * decodeMacroblockInter()'s chroma handling, which is pure residual
- * decode with no separate prediction-mode syntax). Not shared with
- * quantizeChromaIntra() itself since threading a "skip the mode search"
- * flag through it would complicate that function's signature for a
- * caller (Inter) that's the minority case; writeChromaResidual() *is*
- * shared as-is, since it's already mode-independent (pure quantized-
- * coefficient bitstream writing + reconstruction).
- */
-inline void quantizeChromaInter(MbEncodeContext& ctx,
-                                 MacroblockInfo& mb, int targetQp,
-                                 int32_t chromaBlocks[2][4][16],
-                                 int32_t chromaDcGrid[2][4]) {
-  int cQp = chromaQp(targetQp, ctx.chromaQpIndexOffset);
-  int pcx = ctx.mbX * 8, pcy = ctx.mbY * 8;
-  bool chromaAcNonzero = false;
-  bool chromaDcNonzero = false;
-  for (int plane = 0; plane < 2; plane++) {
-    const uint8_t* srcPlane = plane == 0 ? ctx.srcU : ctx.srcV;
-    uint8_t* recPlane = plane == 0 ? ctx.frame->u() : ctx.frame->v();
-    for (int cy = 0; cy < 2; cy++) {
-      for (int cx = 0; cx < 2; cx++) {
-        int idx = cy * 2 + cx;
-        subtractBlock4x4(
-            srcPlane + (size_t)(pcy + cy * 4) * ctx.srcStrideC + pcx + cx * 4,
-            ctx.srcStrideC,
-            recPlane + (size_t)(pcy + cy * 4) * ctx.frame->strideC + pcx +
-                cx * 4,
-            ctx.frame->strideC, chromaBlocks[plane][idx]);
-        forwardDct4x4(chromaBlocks[plane][idx]);
-        chromaDcGrid[plane][idx] = chromaBlocks[plane][idx][0];
-      }
-    }
-    hadamard2x2(chromaDcGrid[plane]);
-    if (quantizeChromaDC2x2(chromaDcGrid[plane], cQp)) chromaDcNonzero = true;
-    for (int idx = 0; idx < 4; idx++) {
-      if (quantizeBlock4x4(chromaBlocks[plane][idx], cQp, true))
-        chromaAcNonzero = true;
-    }
-  }
-  mb.cbpChroma = chromaAcNonzero ? 2 : (chromaDcNonzero ? 1 : 0);
-}
-
-/**
  * Motion-compensates the current macroblock at (mvX,mvY) and computes its
  * full P_L0_16x16 residual (luma 4x4 transform/quantize for all 16
- * blocks, chroma via quantizeChromaInter()) into caller-provided storage,
+ * blocks, chroma via quantizeChroma()) into caller-provided storage,
  * without writing any bitstream - the "residual computation" half of what
  * used to be one monolithic encodeMacroblockInter16x16(). Fills `mb`
  * (type=kMbInter, mv/refIdx via fillPartitionMv(), cbpLuma/cbpChroma) and
@@ -354,7 +385,7 @@ inline void quantizeChromaInter(MbEncodeContext& ctx,
  * effect (needed by whichever caller runs next either way: real residual
  * reconstruction if non-zero, or the skip's own final state if zero).
  */
-inline bool computeInterResidual(MbEncodeContext& ctx,
+TINYH264_WARM bool computeInterResidual(MbEncodeContext& ctx,
                                   const Frame& ref, int16_t mvX,
                                   int16_t mvY, int targetQp, MacroblockInfo& mb,
                                   int32_t lumaBlocks[16][16],
@@ -366,21 +397,20 @@ inline bool computeInterResidual(MbEncodeContext& ctx,
 
   motionCompensate16x16(ctx, ref, mvX, mvY);
 
-  int px0 = ctx.mbX * 16, py0 = ctx.mbY * 16;
+  const BlockQuantizer quantizer(targetQp);
+  const int stride = ctx.frame->strideY;
+  const uint8_t* rec = ctx.frame->yRow(ctx.mbY * 16) + ctx.mbX * 16;
   int cbpLuma = 0;
   for (int blk = 0; blk < 16; blk++) {
-    int bx = kBlk4x4X[blk], by = kBlk4x4Y[blk];
-    int px = px0 + bx * 4, py = py0 + by * 4;
-    subtractBlock4x4(ctx.srcY + (size_t)py * ctx.srcStrideY + px,
-                      ctx.srcStrideY, ctx.frame->yRow(py) + px,
-                      ctx.frame->strideY, lumaBlocks[blk]);
-    forwardDct4x4(lumaBlocks[blk]);
-    if (quantizeBlock4x4(lumaBlocks[blk], targetQp, false))
+    int x = kBlk4x4X[blk] * 4, y = kBlk4x4Y[blk] * 4;
+    if (transformAndQuantize(ctx.blockY + y * 16 + x, 16, rec + y * stride + x,
+                             stride, lumaBlocks[blk], quantizer, false)) {
       cbpLuma |= (1 << (blk / 4));
+    }
   }
   mb.cbpLuma = (uint8_t)cbpLuma;
 
-  quantizeChromaInter(ctx, mb, targetQp, chromaBlocks, chromaDcGrid);
+  quantizeChroma(ctx, mb, targetQp, chromaBlocks, chromaDcGrid);
 
   return mb.cbpLuma == 0 && mb.cbpChroma == 0;
 }
@@ -427,7 +457,7 @@ inline bool wouldHaveZeroResidual(MbEncodeContext& ctx,
  * mb_qp_delta gating note below - same "only coded if there's residual"
  * rule as I_4x4, not I_16x16's unconditional one).
  */
-inline int finishInterMacroblock(BitWriter& bw, MbEncodeContext& ctx,
+TINYH264_WARM int finishInterMacroblock(BitWriter& bw, MbEncodeContext& ctx,
                                   const MacroblockInfo& computedMb,
                                   int32_t lumaBlocks[16][16],
                                   int32_t chromaBlocks[2][4][16],
@@ -435,7 +465,6 @@ inline int finishInterMacroblock(BitWriter& bw, MbEncodeContext& ctx,
                                   int16_t mvY, int qpPrev, int targetQp) {
   MacroblockInfo& mb = ctx.mbInfo->at(ctx.mbX, ctx.mbY);
   mb = computedMb;
-  int px0 = ctx.mbX * 16, py0 = ctx.mbY * 16;
 
   // --- mb_type, ref_idx_l0, mvd_l0 ---------------------------------------
   bw.ue(kPL0_16x16);
@@ -471,28 +500,15 @@ inline int finishInterMacroblock(BitWriter& bw, MbEncodeContext& ctx,
   if (hasResidual) bw.se(targetQp - qpPrev);
   mb.qpY = (int8_t)qpUsed;
 
-  // --- Luma residual: per-block, gated on this block's quadrant's cbpLuma
+  // --- Luma residual ----------------------------------------------------
+  writeLumaResidual(bw, ctx, mb, lumaBlocks);
+  const int stride = ctx.frame->strideY;
+  uint8_t* rec = ctx.frame->yRow(ctx.mbY * 16) + ctx.mbX * 16;
   for (int blk = 0; blk < 16; blk++) {
-    if (mb.cbpLuma & (1 << (blk / 4))) {
-      int bx = kBlk4x4X[blk], by = kBlk4x4Y[blk];
-      int px = px0 + bx * 4, py = py0 + by * 4;
-      int32_t scan[16];
-      for (int k = 0; k < 16; k++) scan[k] = lumaBlocks[blk][kZigZag4x4[k]];
-      int nA = lumaNeighborNnz(ctx, bx, by, -1, 0);
-      int nB = lumaNeighborNnz(ctx, bx, by, 0, -1);
-      int nC = predictNc(nA, nB);
-      encodeResidualBlockCavlc(bw, nC, 16, scan);
-      uint32_t totalCoeff = 0;
-      for (int k = 0; k < 16; k++) if (scan[k] != 0) totalCoeff++;
-      mb.nnz[blk] = (uint8_t)totalCoeff;
-
-      int32_t block[16];
-      for (int i = 0; i < 16; i++) block[i] = lumaBlocks[blk][i];
-      dequant4x4(block, targetQp, false);
-      idct4x4(block);
-      addResidual4x4(ctx.frame->yRow(py) + px, ctx.frame->strideY, block);
-    } else {
-      mb.nnz[blk] = 0;
+    if (mb.nnz[blk] != 0) {
+      reconstructLuma4x4(
+          rec + kBlk4x4Y[blk] * 4 * stride + kBlk4x4X[blk] * 4, stride,
+          lumaBlocks[blk], targetQp);
     }
   }
 
@@ -506,7 +522,7 @@ inline int finishInterMacroblock(BitWriter& bw, MbEncodeContext& ctx,
  * transform/quantize/CAVLC (the residual side mirrors
  * encodeMacroblockIntra4x4()'s luma loop closely - full per-4x4-block
  * transform, no Hadamard DC special-case, since that only applies to
- * Intra16x16 - and reuses quantizeChromaInter()/writeChromaResidual() for
+ * Intra16x16 - and reuses quantizeChroma()/writeChromaResidual() for
  * chroma). A thin wrapper around computeInterResidual() +
  * finishInterMacroblock() (see each one's own comment) for callers that
  * don't already have a computed residual to reuse - Encoder::

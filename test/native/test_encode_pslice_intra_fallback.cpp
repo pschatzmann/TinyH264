@@ -99,11 +99,9 @@ size_t encodePFrameNoFallback(Frame& refFrame, MbInfoTable& mbInfo,
   int pendingSkipRun = 0;
   for (int mbAddr = 0; mbAddr < totalMbs; mbAddr++) {
     int mbX = mbAddr % mbWidth, mbY = mbAddr / mbWidth;
-    mbInfo.beginMb(mbX, mbY, ctx.sliceId);
-    ctx.mbX = mbX;
-    ctx.mbY = mbY;
+    ctx.beginMb(mbX, mbY);
     int16_t bestMv[2];
-    motionSearch16x16(ctx, refFrame, bestMv);
+    motionSearch(ctx, refFrame, bestMv, 8, MotionSearchAlgorithm::Exhaustive);
     int16_t skipMvVal[2];
     skipMv(ctx, skipMvVal);
     bool isSkip = bestMv[0] == skipMvVal[0] && bestMv[1] == skipMvVal[1] &&

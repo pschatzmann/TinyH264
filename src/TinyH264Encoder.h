@@ -77,6 +77,12 @@
 // To use the portable one on these as well:
 //   TinyH264Encoder<StdAllocator<uint8_t>, MotionCompensationCpp> encoder;
 //
+// The MotionEstimation template parameter does the same for the motion search
+// (encoder/h264_motion_estimation.h): MotionEstimationS3 (SIMD) on an ESP32-S3,
+// MotionEstimationWord on the others. To use the portable one:
+//   TinyH264Encoder<StdAllocator<uint8_t>, DefaultMotionCompensation,
+//                   MotionEstimationCpp> encoder;
+//
 // See h264_config.h for the resolution budget (H264_MAX_WIDTH/
 // H264_MAX_HEIGHT, shared with TinyH264Decoder).
 
@@ -99,7 +105,8 @@ namespace tinyh264 {
  * straight through, regardless of which concrete type it holds.
  */
 template <typename Allocator = StdAllocator<uint8_t>,
-          typename MotionComp = DefaultMotionCompensation>
+          typename MotionComp = DefaultMotionCompensation,
+          typename MotionEst = DefaultMotionEstimation>
 class TinyH264Encoder {
  public:
   /**
@@ -114,15 +121,13 @@ class TinyH264Encoder {
    */
   TinyH264Encoder(int width = 0, int height = 0, int keyframeInterval = 0)
       : concreteEncoder_(memRes_, width, height, keyframeInterval,
-                         motionComp_) {}
+                         motionComp_, motionEst_) {}
 
   /**
    * True if this build can actually use ESP32-P4's dedicated hardware
    * H.264 encoder - i.e. this is being compiled for the `esp32p4`
-   * target (chip revision < 3.0 - see
-   * `encoder/h264_hw_encoder_p4.h`'s file comment for why that specific
-   * silicon revision). Unlike an earlier version of this feature, this
-   * is available from a plain Arduino IDE/`arduino-cli` sketch build
+   * target, any chip revision. Unlike an earlier version of this feature,
+   * this is available from a plain Arduino IDE/`arduino-cli` sketch build
    * too - the hardware driver talks directly to the H.264 core/DMA
    * registers and only genuinely generic ESP-IDF infrastructure
    * (`esp_intr_alloc`/`esp_cache_msync`/FreeRTOS), none of which needs
@@ -477,6 +482,7 @@ class TinyH264Encoder {
   // build from.
   AllocatorMemoryResource<Allocator> memRes_;
   MotionComp motionComp_;
+  MotionEst motionEst_;
   // Every public method above calls straight into this one instance -
   // no separate SoftwareEncoder/HwEncoderP4 pair and no pointer
   // indirection to pick between them, since only one concrete type is

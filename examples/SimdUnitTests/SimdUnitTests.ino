@@ -5,10 +5,13 @@
  *    chips, against the literal per-sample formulas of the H.264 spec, like
  *    test/native/test_motion_comp.cpp
  *  - the deblocking filters of EdgeFilterPie against EdgeFilterCpp
+ *  - MotionEstimationS3 or MotionEstimationP4, and also the ones for other
+ *    chips, against the plain formula, like test/native/test_motion_estimation.cpp
  *
  * Any board will run this sketch, but only these two have SIMD kernels.
  */
 #include <TinyH264Decoder.h>
+#include <TinyH264Encoder.h>
 
 using namespace tinyh264;
 
@@ -148,6 +151,42 @@ void testDeblocking() {
 }
 #endif
 
+/// Compares a MotionEstimation class with the plain formula.
+static void testMotionEstimation(MotionEstimation& me) {
+  alignas(16) static uint8_t block[256];
+  alignas(16) static uint8_t ref[17 * 48];
+  int cases = 0, bad = 0;
+  auto check = [&](const char* name, int got, int want, int limit) {
+    cases++;
+    bool ok = want < limit ? got == want : got >= limit;
+    if (!ok && bad++ < 10) {
+      Serial.printf("FAIL %s got %d, want %d, limit %d\n", name, got, want, limit);
+    }
+  };
+  for (int i = 0; i < 200; i++) {
+    for (uint8_t& p : block) p = i == 0 ? 255 : (i & 1) ? rng() : (rng() & 1) * 255;
+    for (uint8_t& p : ref) p = i == 0 ? 0 : (i & 2) ? rng() : (rng() & 1) * 255;
+    for (int stride = 32; stride <= 48; stride += 16) {
+      for (int offset = 0; offset < 16; offset++) {
+        int want = 0;
+        for (int k = 0; k < 256; k++) {
+          want += abs(block[k] - ref[offset + k / 16 * stride + k % 16]);
+        }
+        check("16x16", me.sad16x16(block, ref + offset, stride, 0x7FFFFFFF), want,
+              0x7FFFFFFF);
+        check("16x16", me.sad16x16(block, ref + offset, stride, want), want, want);
+      }
+    }
+    for (int b = 0; b < 256; b += 16) {
+      int want = 0;
+      for (int k = b; k < b + 16; k++) want += abs(block[k] - ref[k]);
+      check("4x4", me.sad4x4(block + b, ref + b, 0x7FFFFFFF), want, 0x7FFFFFFF);
+      check("4x4", me.sad4x4(block + b, ref + b, want), want, want);
+    }
+  }
+  Serial.printf("%s: %d cases, %d failures\n", bad ? "FAIL" : "PASS", cases, bad);
+}
+
 void setup() {
   Serial.begin(115200);
   delay(1500);
@@ -179,6 +218,17 @@ void loop() {
   Serial.println("Testing EdgeFilterPie");
   testDeblocking();
 #endif
+#if defined(CONFIG_IDF_TARGET_ESP32S3) || defined(CONFIG_IDF_TARGET_ESP32P4)
+  Serial.println("Testing the SIMD motion estimation");
+  DefaultMotionEstimation estimation;
+  testMotionEstimation(estimation);
+#endif
+  Serial.println("Testing MotionEstimationCpp");
+  MotionEstimationCpp portableEstimation;
+  testMotionEstimation(portableEstimation);
+  Serial.println("Testing MotionEstimationWord");
+  MotionEstimationWord wordEstimation;
+  testMotionEstimation(wordEstimation);
   Serial.println("DONE");
   delay(5000);
 }
